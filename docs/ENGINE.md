@@ -134,6 +134,22 @@ POJ2878 root（约 3,800 万对 reads，32 线程）1.0.0 实测 329 分钟：
   谱系的参考拷贝里（allowed 位掩码，原子 OR）；allowed ≠ 0 时 mask &= allowed，mask 变 0 的删掉，重建分桶。动机：犬蔷薇留出 v3，
   祖先 marker 来自加了 0.5–2% 替换的序列时，亚基因组共有位点上的祖先突变变成另一祖先的"特异" k-mer，来源在参考里的 read 有 1–2% 被判错谱系。
 
+## 1d. 1.1.2（2026-12-07）：原生群体 SNP 建库、双内置比对器、运行时 SNP 清洗
+
+- **`lq snpdb-pop`（`src/popcall.cpp`）**：单趟 C++17 + OpenMP 的群体 SNP 建库器，无 `minimap2`/`samtools`/
+  `bcftools`/`GATK`、无中间 BAM。`--mode cds`（默认）用 canonical minimizer 预筛 + 跨外显子边界的
+  overhang-aware Kadane 局部比对；`--mode genome` 按块（`--chunk-mb`）覆盖编码与非编码区并输出 VCF 4.2。
+  `-t 1` 与 `-t N` 输出逐位一致。`lq run --pop-samples MANIFEST.tsv` 直接接入定量流程。
+- **双内置比对器**：`lqmapper`（`lqmap` 为其兼容别名）保持 1.1.0 的严格端到端无缺口语义；
+  `lqmapall` 增加末端 overhang soft-clip、±3 bp banded indel 校验与缺失 UTR 边界 mate rescue。
+  两者共用 `lqmap.k21.bin` 索引缓存。
+- **群体 SNP 定向清洗与平局免疫**：`--snp-clean`（`AF_other - AF_own < diff` 与 `0.5` 回退位点）
+  在 `quant`/`run`/`snpdb-vcf`/`snpdb-pop` 中一致可用；跨谱系 `min_nm` 平局时默认抑制 SNP 计分
+  （`--no-snp-tie-guard` 或 `LQ_COMPAT_100=1` 关闭）。
+- **性能**：SSE4.2 向量化 `Mapper::verify()`、1-mismatch 单桶重播、收紧 `Mapper::rescue()` 的 NM 预算、
+  `ScanBatch::drecs` 直通；`lq quant` 整体较 1.1.1 快约 2.7–3.8 倍（同数据、同线程）。
+- 新增自检：`tests/popsnp_v112_selftest.sh`、`tests/lqmap_v112_selftest_and_bench.sh`。
+
 ## 2. 语言：C++17 + OpenMP + zlib
 
 - 速度：C++ 和 Rust 都编译成本地机器码，同样的数据结构速度相同，差别在写法，不在语言。
@@ -212,7 +228,8 @@ src/scan.cpp/.hpp   比对记录 -> 候选与等价类
 src/lineage.cpp/.hpp  k-mer / SNP 血统、PoE、marker 清洗
 src/model.cpp/.hpp  模型、global EM、有效长度、GC、part 文件
 src/em.cpp          em
-src/lqmap.cpp/.hpp  自带比对器
+src/lqmap.cpp/.hpp  自带比对器（lqmapper / lqmapall）
+src/popcall.cpp     snpdb-pop：原生群体 SNP 建库
 src/longread.cpp    lrpick / lrcount
 src/tools.cpp       matrix、export
 src/binio.hpp       .lqb / .lqres 与文本写出

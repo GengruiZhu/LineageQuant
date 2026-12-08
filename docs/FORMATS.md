@@ -1,4 +1,4 @@
-# LineageQuant 1.1.0 file formats
+# LineageQuant 1.1.2 file formats
 
 ## Binary outputs
 

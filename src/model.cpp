@@ -21,6 +21,17 @@ namespace lq {
 // ================================================================== options
 Opts parse_opts(int argc, char** argv, void (*usage)()) {
     Opts a;
+    {   // 1.1.1: the equivalence tests against 1.0.0 run with the EM defaults of 1.0.0; explicit options still win
+        const char* c = getenv("LQ_COMPAT_100");
+        if (c && *c && std::string(c) != "0") { a.compat100 = true; a.em_accel = "none"; a.max_iter = 5000; a.lineage_legacy = true; }
+    }
+    {   // "1a" (2026-11-30): the lineage factor's own compat switch, independent of the EM compat100 above so the
+        // two changes (EM defaults; how a lineage call enters an ambiguous equivalence class) can be turned on and
+        // off separately. LQ_COMPAT_100=1 implies lineage_legacy=true for full 1.0.0/1.1.0 reproduction (set just
+        // above); LQ_COMPAT_LINEAGE, if present, always wins over that implication, in either direction.
+        const char* c = getenv("LQ_COMPAT_LINEAGE");
+        if (c && *c) a.lineage_legacy = (std::string(c) != "0");
+    }
     auto num = [](const std::string& k, const std::string& v) {
         double x;
         if (!py_float(v, x)) die("invalid value for " + k + ": " + v);
@@ -60,6 +71,11 @@ Opts parse_opts(int argc, char** argv, void (*usage)()) {
         else if (k == "--gc-fl-samples") a.gc_fl_samples = (int)num(k, val());
         else if (k == "--eff-out") a.eff_out = val();
         else if (k == "--marker-clean") a.marker_clean = true;
+        else if (k == "--snp-clean") a.snp_clean = true;
+        else if (k == "--snp-clean-diff") a.snp_clean_diff = num(k, val());
+        else if (k == "--no-snp-tie-guard") a.snp_tie_guard = false;
+        else if (k == "--lineage-rescue") a.lineage_rescue = true;
+        else if (k == "--unassembled-copies") a.unassembled_copies = true;
         else if (k == "--max-iter") a.max_iter = (int)num(k, val());
         else if (k == "--min-iter") a.min_iter = (int)num(k, val());
         else if (k == "--tol") a.tol = num(k, val());
@@ -69,6 +85,12 @@ Opts parse_opts(int argc, char** argv, void (*usage)()) {
         else if (k == "--p-weight-none") a.pw_none = num(k, val());
         else if (k == "--p-alpha") a.p_alpha = num(k, val());
         else if (k == "--p-floor") a.p_floor = num(k, val());
+        else if (k == "--calibrate-lineage") {
+            a.calibrate_lineage = val();
+            if (a.calibrate_lineage != "off" && a.calibrate_lineage != "auto" && a.calibrate_lineage != "force")
+                die("--calibrate-lineage must be off, auto or force, got " + a.calibrate_lineage);
+        }
+        else if (k == "--calib-min-bucket") a.calib_min_bucket = (long long)num(k, val());
         else if (k == "--theta-prior-lr") a.tp_lr = num(k, val());
         else if (k == "--theta-prior-kmer") a.tp_kmer = num(k, val());
         else if (k == "--theta-prior-cap") a.tp_cap = num(k, val());
@@ -137,10 +159,16 @@ Opts parse_opts(int argc, char** argv, void (*usage)()) {
     if (a.gc_fl_samples < 1 || a.gc_fl_samples > 1000) die("--gc-fl-samples must be 1..1000");
     if (a.init != "theta" && a.init != "uniform") die("--init must be theta|uniform");
     if (a.em_accel != "none" && a.em_accel != "squarem") die("--em-accel must be none|squarem");
-    if (a.aligner != "bowtie2" && a.aligner != "lqmap" && a.aligner != "sa") die("--aligner must be bowtie2|lqmap|sa");
+    if (a.aligner != "bowtie2" && a.aligner != "lqmap" && a.aligner != "lqmapper" && a.aligner != "lqmapall" && a.aligner != "sa")
+        die("--aligner must be bowtie2|lqmapper|lqmap|lqmapall|sa");
     if (a.fld_weight) die("--fld-weight (experimental G5) is not implemented in lqcore; use the Python engine");
     if (a.snp_pick != "best" && a.snp_pick != "most" && a.snp_pick != "first") die("--snp-pick must be best|most|first");
+    if (a.compat100) a.snp_tie_guard = false;
+    if (a.snp_clean_diff < 0.0 || a.snp_clean_diff > 1.0) die("--snp-clean-diff must be in [0, 1]");
     if (a.threads < 1) a.threads = 1;
+    if (a.lineage_rescue && a.unassembled_copies)
+        die("--lineage-rescue and --unassembled-copies are mutually exclusive (two different mechanisms for the "
+            "same idea -- missing reference copies -- meant to be compared, not combined)");
     return a;
 }
 
@@ -381,8 +409,12 @@ void Model::set_lineages(const std::vector<std::string>& lins) {
     std::unordered_map<std::string, int> lin_rank;
     for (size_t k = 0; k < lins.size(); ++k) lin_rank[lins[k]] = (int)k;
     tlin.assign(T, -1);
+    // 1.1.1 fix: every target that carries a lineage in the ancestry table is labelled, not just the members of an
+    // allele cluster. Orphans take part in the EM (they share equivalence classes with allele copies) and used to fall
+    // back to the neutral 1/L factor while the copies next to them got their P: in a P(S1) = 0.98 class an S1 orphan was
+    // weighted 0.25 and lost ~4x of the reads to the cluster copy. Targets without a label keep 1/L (an unknown lineage).
+    size_t n_lab = 0, n_lab_orph = 0, n_unl = 0;
     for (uint32_t i = 0; i < T; ++i) {
-        if (!is_al[i]) continue;
         const std::string& n = names[i];
         std::string lin = "?";
         auto it = anc.find(n);
@@ -393,7 +425,54 @@ void Model::set_lineages(const std::vector<std::string>& lins) {
         }
         auto r = lin_rank.find(lin);
         tlin[i] = r == lin_rank.end() ? -1 : r->second;
+        if (tlin[i] >= 0) { ++n_lab; if (!is_al[i]) ++n_lab_orph; } else ++n_unl;
     }
+    if (!lins.empty())
+        logm("[INFO] lineage labels: " + commas((long long)n_lab) + " targets (" + commas((long long)n_lab_orph) +
+             " outside clusters) / " + commas((long long)n_unl) + " without a lineage (neutral factor)");
+}
+
+// 1.1.1 "1c": one virtual target per (cluster, missing lineage) pair -- a lineage that has NO real member
+// among this cluster's targets. Deterministic given cl_sorted/lineages/tlin (same inputs always produce the
+// same targets, in the same cl_sorted x lineages order), so a quant chunk's M and the final em merge's M
+// -- each rebuilding independently from the same Theta/ancestry/cluster/lineage inputs -- create identical
+// virtual targets; any divergence changes Model::fingerprint() and is caught by merge_part's own check.
+// Mirrors apply_lineage_rescue's existing <cluster>|unassembled_<LINEAGE> target shape exactly (same name,
+// same has_cl=1/is_al=0/no Theta row) so the alpha-init and <1-fragment Final_Theta logic already in solve_em
+// treats it identically to a rescue-created one -- no new code needed there.
+void Model::create_unassembled_targets() {
+    const size_t NC = cl_sorted.size(), L = lineages.size();
+    cl_unassembled.assign(NC * L, NOCL);
+    if (!NC || !L) return;
+    std::vector<char> present(NC * L, 0);
+    std::vector<double> cl_len(NC, 0.0), cl_n(NC, 0.0);
+    for (uint32_t t = 0; t < T; ++t) {
+        if (!has_cl[t] || cl_int[t] == NOCL) continue;
+        cl_len[cl_int[t]] += tlen[t];
+        cl_n[cl_int[t]] += 1.0;
+        if (tlin[t] >= 0) present[(size_t)cl_int[t] * L + (size_t)tlin[t]] = 1;
+    }
+    long long n_new = 0;
+    for (size_t ci = 0; ci < NC; ++ci) {
+        for (size_t l = 0; l < L; ++l) {
+            if (present[ci * L + l]) continue;
+            const uint32_t id = T;
+            names.push_back(cl_sorted[ci] + "|unassembled_" + lineages[l]);
+            tlen.push_back(cl_n[ci] > 0 ? cl_len[ci] / cl_n[ci] : 1000.0);
+            tcl.push_back(cl_sorted[ci]);
+            has_cl.push_back(1);
+            is_al.push_back(0);             // no Theta, no allele class: same shape as a rescue-created target
+            cl_int.push_back((uint32_t)ci);
+            tlin.push_back((int)l);
+            POOLG.push_back({});
+            anc[names.back()] = lineages[l];
+            cl_unassembled[ci * L + l] = id;
+            ++T;
+            ++n_new;
+        }
+    }
+    if (n_new) logm("[INFO] [1.1.1 \"1c\"] --unassembled-copies: " + commas(n_new) + " missing-lineage targets added across " +
+                     commas((long long)NC) + " clusters");
 }
 
 uint64_t Model::fingerprint() const {
@@ -686,6 +765,111 @@ struct EmPin {
     }
 };
 }  // namespace
+
+// ================================================================== 1.1.1 lineage rescue
+void apply_lineage_rescue(Model& M, Evidence& ev, const Opts& o) {
+    if (!o.lineage_rescue) return;
+    const size_t L = M.lineages.size();
+    if (!L || M.tlin.size() != M.T) {
+        logm("[WARN] --lineage-rescue: no lineage evidence in this run (needs --markers or --snp-db and -a) -> rescue off");
+        return;
+    }
+    const size_t NC = M.cl_sorted.size();
+    std::vector<double> cl_len(NC, 0.0), cl_n(NC, 0.0);
+    for (uint32_t t = 0; t < M.T; ++t)
+        if (M.has_cl[t] && M.cl_int[t] != NOCL) { cl_len[M.cl_int[t]] += M.tlen[t]; cl_n[M.cl_int[t]] += 1.0; }
+    auto has_lin = [&](uint32_t t, int l) {
+        const auto& mem = M.POOLG[t];
+        if (mem.empty()) return M.tlin[t] == l;
+        for (uint32_t m : mem) if (M.tlin[m] == l) return true;
+        return false;
+    };
+    std::map<std::pair<uint32_t, int>, uint32_t> rtid;
+    auto rescue_target = [&](uint32_t ci, int l) -> uint32_t {
+        const auto key = std::make_pair(ci, l);
+        auto it = rtid.find(key);
+        if (it != rtid.end()) return it->second;
+        const uint32_t id = M.T;
+        const std::string nm = M.cl_sorted[ci] + "|unassembled_" + M.lineages[l];
+        M.names.push_back(nm);
+        M.tlen.push_back(cl_n[ci] > 0 ? cl_len[ci] / cl_n[ci] : 1000.0);
+        M.tcl.push_back(M.cl_sorted[ci]);
+        M.has_cl.push_back(1);
+        M.is_al.push_back(0);          // no Theta, no class: its count is the rescued fragments
+        M.cl_int.push_back(ci);
+        M.tlin.push_back(l);
+        M.POOLG.push_back({});
+        M.anc[nm] = M.lineages[l];
+        M.T += 1;
+        ev.single.push_back(0.0);
+        rtid.emplace(key, id);
+        return id;
+    };
+    KeyMap nx;
+    double n_info = 0, n_keep = 0, n_restrict = 0, n_rescue = 0, n_multi = 0;
+    std::vector<uint32_t> tg;
+    std::vector<int> dn;
+    std::vector<size_t> sel;
+    std::string nk;
+    for (size_t c = 0; c < ev.eqx.size(); ++c) {
+        const std::string& k = *ev.eqx.keys[c];
+        const uint64_t cnt = ev.eqx.cnt[c];
+        size_t n;
+        memcpy(&n, k.data(), sizeof n);
+        size_t off = sizeof n + n * 4;
+        const bool hp = k[off] != 0;
+        const size_t off_f = off + 1;
+        off = off_f + (hp ? n * 8 : 0);
+        const bool hd = k[off] != 0;
+        const size_t off_d = off + 1;
+        off = off_d + (hd ? n * 4 : 0);
+        if (off + 2 > k.size() || k[off] != 'R') { nx.add(k, cnt); continue; }
+        const int ls = (int)(signed char)k[off + 1];
+        const std::string base = k.substr(0, off);
+        n_info += (double)cnt;
+        tg.resize(n); dn.assign(n, 0);
+        for (size_t i = 0; i < n; ++i) memcpy(&tg[i], k.data() + sizeof n + 4 * i, 4);
+        if (hd) for (size_t i = 0; i < n; ++i) memcpy(&dn[i], k.data() + off_d + 4 * i, 4);
+        int mn = INT32_MAX;
+        for (size_t i = 0; i < n; ++i) mn = std::min(mn, dn[i]);
+        bool in_best = false;
+        for (size_t i = 0; i < n && !in_best; ++i) if (dn[i] == mn && has_lin(tg[i], ls)) in_best = true;
+        if (in_best || ls < 0 || (size_t)ls >= L) { nx.add(base, cnt); n_keep += (double)cnt; continue; }
+        sel.clear();
+        for (size_t i = 0; i < n; ++i) if (has_lin(tg[i], ls)) sel.push_back(i);
+        if (!sel.empty()) {                      // restrict the class to the copies of the Specific lineage
+            n_restrict += (double)cnt;
+            if (sel.size() == 1) { ev.single[tg[sel[0]]] += (double)cnt; continue; }
+            const size_t m = sel.size();
+            nk.clear();
+            nk.append((const char*)&m, sizeof m);
+            for (size_t i : sel) nk.append((const char*)&tg[i], 4);
+            nk.push_back(hp ? 1 : 0);
+            if (hp) for (size_t i : sel) nk.append(k.data() + off_f + 8 * i, 8);
+            nk.push_back(hd ? 1 : 0);
+            if (hd) for (size_t i : sel) nk.append((const char*)&dn[i], 4);
+            nx.add(nk, cnt);
+            continue;
+        }
+        uint32_t ci = NOCL;
+        bool one = true;
+        for (size_t i = 0; i < n; ++i) {
+            if (dn[i] != mn) continue;
+            const uint32_t c2 = M.has_cl[tg[i]] ? M.cl_int[tg[i]] : NOCL;
+            if (c2 == NOCL || (ci != NOCL && c2 != ci)) { one = false; break; }
+            ci = c2;
+        }
+        if (!one || ci == NOCL) { nx.add(base, cnt); n_multi += (double)cnt; continue; }
+        ev.single[rescue_target(ci, ls)] += (double)cnt;
+        n_rescue += (double)cnt;
+    }
+    std::swap(ev.eqx, nx);
+    logm(sfmt("[INFO] [1.1.1] lineage rescue: %s fragments with a Specific lineage; %s kept (lineage among the best candidates), "
+              "%s restricted to candidates of their lineage, %s counted for %s unassembled-copy targets, %s left (best candidates "
+              "in several clusters)", commas((long long)n_info).c_str(), commas((long long)n_keep).c_str(),
+              commas((long long)n_restrict).c_str(), commas((long long)n_rescue).c_str(), commas((long long)rtid.size()).c_str(),
+              commas((long long)n_multi).c_str()));
+}
 
 void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
     const uint32_t T = M.T;
@@ -1171,6 +1355,18 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
     it_total += it;
     }   // rounds
     if (n_rounds > 1) it = it_total;
+    // 1.1.1: log-likelihood of the final estimate (the objective SQUAREM monitors: multinomial, up to a constant, the
+    // theta0 prior counted as extra fragments). One extra E/M evaluation on scratch buffers; the estimate is unchanged.
+    double loglik = 0.0;
+    bool has_ll = false;
+    if (!a.compat100) {
+        if (clog.size() != C) clog.assign(C, 0.0);
+        std::vector<double> sa(T), sc(T);
+        std::vector<char> sb(T);
+        step(alpha.data(), sa.data(), sc.data(), sb.data(), true, loglik);
+        has_ll = std::isfinite(loglik);
+        if (has_ll) logm(sfmt("[INFO] EM log-likelihood of the estimate: %.4f (multinomial, up to a constant)", loglik));
+    }
     pin.unpin(P);
     if (rel < a.tol) {
         logm("[INFO] EM converged: " + std::to_string(it) + " iterations (last relative change " + sfmt("%.2e", rel) +
@@ -1200,16 +1396,39 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
     }
     std::vector<double> fin(T, 1.0);
     if (M.n_al) {
-        std::vector<double> Sx(NC, 0.0);
-        for (uint32_t t = 0; t < T; ++t) if (M.is_al[t]) Sx[M.cl_int[t]] += alpha[t];
+        // 1.1.1: unassembled-copy targets of --lineage-rescue (has_cl, not is_al) count in their cluster's shares
+        auto in_cl = [&](uint32_t t) { return M.is_al[t] || (M.has_cl[t] && M.cl_int[t] != NOCL); };
+        std::vector<double> Sx(NC, 0.0), Sn(NC, 0.0), S0(NC, 0.0);
+        std::vector<char> has(NC, 0), noev(NC, 0);
         for (uint32_t t = 0; t < T; ++t) {
-            if (!M.is_al[t]) continue;
-            double z = Sx[M.cl_int[t]];
+            if (!in_cl(t)) continue;
+            const uint32_t j = M.cl_int[t];
+            has[j] = 1;
+            Sx[j] += alpha[t];
+            Sn[j] += counts[t];
+            if (M.is_al[t]) S0[j] += th0[t];
+        }
+        // 1.1.1: a cluster with less than one assigned fragment has no evidence for its shares: its alpha is the vanishing
+        // remainder of shared classes and the EM leaves it wherever its path ends (plain EM and SQUAREM put it on
+        // different copies). Final_Theta = Initial_Theta normalised in the cluster instead. LQ_COMPAT_100: as 1.0.0.
+        long long n_noev = 0;
+        if (!a.compat100)
+            for (size_t j = 0; j < NC; ++j)
+                if (has[j] && Sn[j] < 1.0) { noev[j] = 1; ++n_noev; }
+        for (uint32_t t = 0; t < T; ++t) {
+            if (!in_cl(t)) continue;
+            const uint32_t j = M.cl_int[t];
+            if (noev[j]) { fin[t] = (M.is_al[t] && S0[j] > 0) ? th0[t] / S0[j] : 0.0; continue; }
+            double z = Sx[j];
             fin[t] = z > 0 ? alpha[t] / std::max(z, 1e-300) : 0.0;
         }
+        if (!a.compat100)
+            logm("[INFO] clusters with < 1 assigned fragment: " + commas(n_noev) + " -> Final_Theta = Initial_Theta (normalised)");
     }
     ResultBin R;
     R.iter = it;
+    R.loglik = loglik;
+    R.has_ll = has_ll;
     R.cluster.resize(T); R.allele.resize(T); R.ancestry.resize(T);
     R.th0.resize(T); R.counts.resize(T); R.fin.resize(T); R.tlen.resize(T); R.eff.resize(T); R.gc.resize(T);
     for (uint32_t i = 0; i < T; ++i) {
@@ -1222,7 +1441,7 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
             auto aj = M.anc.find(std::string(rsplit_dot(n)));
             R.ancestry[i] = aj != M.anc.end() ? aj->second : (M.has_cl[i] ? "UNKNOWN" : "ORPHAN");
         }
-        R.th0[i] = th0[i]; R.counts[i] = counts[i]; R.fin[i] = fin[i];
+        R.th0[i] = (M.has_cl[i] && !M.is_al[i]) ? 0.0 : th0[i]; R.counts[i] = counts[i]; R.fin[i] = fin[i];
         R.tlen[i] = M.tlen[i]; R.eff[i] = eff[i]; R.gc[i] = gc_factor.empty() ? 1.0 : gc_factor[i];
     }
     if (ends_with(a.out, ".lqres")) {   // 1.1.0: one binary file per sample (EM + effective lengths + per-reference counts)

@@ -106,16 +106,22 @@ struct Cfg {
     std::string fasta, gff, clusters, ancestry, orphan, target_ids, ploidy = "allo";
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> ancestors;   // name -> [(fa, gff)]
     std::vector<std::pair<std::string, std::string>> markers;
-    bool marker_clean = false, msa_snp = false, legacy_lineages = false, text = true, dry = false;
-    std::string vcf, phased_fasta, longread;
+    bool marker_clean = false, snp_clean = false, no_snp_tie_guard = false;
+    std::string snp_clean_diff = "0.2";
+    bool msa_snp = false, legacy_lineages = false, text = true, dry = false;
+    bool rescue = false;   // 1.1.1 --lineage-rescue
+    bool unassembled_copies = false;   // 1.1.1 "1c" --unassembled-copies (mutually exclusive with rescue)
+    std::string vcf, pop_samples, phased_fasta, longread;
     std::vector<std::string> sample_lists;
     std::string data_dir = "./data", out_dir = "./results";
     std::string aligner = "bowtie2", salmon = "salmon";
     int max_aln = 200, threads = 16, kmer = 21, lineage_kmer = 31, min_lr_depth = 5;
     std::string shrinkage = "10.0", error_rate = "0.01";
     bool adaptive = false, no_bonus = false, no_chimeric = false, no_pool = false, gc_bias = false;
-    std::string em_accel = "none", nm_weight = "auto", eff_len = "eff", tpm_length;
+    std::string em_accel, em_max_iter, em_min_iter, em_tol;   // 1.1.1: empty = the engine's default (squarem / 20000 / 50 / 1e-3)
+    std::string nm_weight = "auto", eff_len = "eff", tpm_length;
     std::string pw_spec = "1.0", pw_conf = "0.0", pw_none = "0.0", p_alpha = "0.0", p_floor = "0.001";
+    std::string calibrate_lineage = "off", calib_min_bucket = "200";   // 1.1.1 "1b
     std::string tp_lr = "1.0", tp_kmer = "0.0", tp_cap = "0.0";
     std::string theta_sum = "neumaier";
     std::string engine = "cpp", em_engine = "global";
@@ -137,7 +143,16 @@ void usage() {
         "  --ancestor NAME:fa,gff  progenitor genome for k-mer markers (repeatable; the same NAME twice = several samples)\n"
         "  --markers NAME:fasta    pre-built lineage marker FASTA (repeatable; skips the KMC build)\n"
         "  --marker-clean          drop marker k-mers that occur in a reference copy of another lineage (1.1.0; off)\n"
+        "  --lineage-rescue        fragments whose Specific lineage is absent from their best candidates go to the candidates of\n"
+        "                          that lineage, or to <cluster>|unassembled_<LINEAGE> (copies missing from the reference; 1.1.1; off)\n"
+        "  --unassembled-copies    1.1.1 \"1c\": inject each cluster's missing-lineage copies as extra candidates at scan\n"
+        "                          time, weighted by continuous marker posterior (no threshold); mutually exclusive with\n"
+        "                          --lineage-rescue (off)\n"
         "  --vcf FILE --gff FILE --sample-lists NAME:file ...   population-VCF SNP route\n"
+        "  --pop-samples FILE      native C++ population SNP route (`lq snpdb-pop --mode cds` on --fasta; no BAM)\n"
+        "  --snp-clean             drop directional ILS/contradictory population SNPs against --ancestry (1.1.2; off)\n"
+        "  --snp-clean-diff X      minimum AF_other - AF_own for --snp-clean (default: 0.2)\n"
+        "  --no-snp-tie-guard      disable 1.1.2 cross-lineage min_nm tie immunity (default: on)\n"
         "  --msa-snp               MSA SNP route on the copies in --fasta;  --phased-fasta FILE: on a separate CDS FASTA\n"
         "  --legacy-lineages       MSA SNP database with the lineage list of LineageQuant 1.0.0 (see snpdb-msa -h)\n"
         "  --longread BAM          long-read alignments (minimap2 -a -N 50 -p 0.95 to the transcriptome) anchor Theta\n"
@@ -150,14 +165,16 @@ void usage() {
         "                          lq export), outside the timed quantification\n"
         "\n"
         "alignment\n"
-        "  --aligner bowtie2|lqmap|sa   bowtie2 (default; RSEM settings, streamed, no BAM) | lqmap (built in, same rules)\n"
-        "                          | sa (Salmon selective alignment proposes, ungapped re-verification)\n"
+        "  --aligner bowtie2|lqmapper|lqmap|lqmapall|sa   bowtie2 (default; RSEM settings) | lqmapper/lqmap (built in, strict)\n"
+        "                          | lqmapall (built in, permissive overhang/indel/UTR-boundary) | sa (Salmon selective alignment)\n"
         "  --salmon PATH           salmon for --aligner sa;  --max-alignments N   bowtie2 -k (200)\n"
         "\n"
         "runtime / tuning\n"
         "  -t, --threads N (16)    --kmer K (21, Theta)    --lineage-kmer K (31)    --shrinkage X (10.0)\n"
         "  --adaptive-shrinkage    --no-paired-bonus       --min-lr-depth N (5)     --error-rate P (0.01)   --no-chimeric\n"
-        "  --em-accel none|squarem      none (default) = the EM of 1.0.0; squarem: same maximum, far fewer iterations\n"
+        "  --em-accel squarem|none      squarem (default, 1.1.1): same maximum as the plain EM, far fewer iterations;\n"
+        "                               none = the plain EM of 1.0.0 / 1.1.0\n"
+        "  --em-max-iter N (20000)      --em-min-iter N (50)    --em-tol X (1e-3: largest relative change of a target)\n"
         "  --theta-sum compensated|plain   float sums of Theta: compensated (default) = 1.0.0 under Python >= 3.12,\n"
         "                          plain = 1.0.0 under Python <= 3.11 (last-digit differences only)\n"
         "\n"
@@ -165,6 +182,7 @@ void usage() {
         "  --nm-weight auto|off|X  --no-pool-identical   --eff-len off|len|eff|fld (eff)   --gc-bias (1.1.0; off)\n"
         "  --p-weight-specific 1.0 --p-weight-conflict 0.0 --p-weight-none 0.0 --p-alpha 0.0 --p-floor 1e-3\n"
         "  --theta-prior-lr 1.0    --theta-prior-kmer 0.0  --theta-prior-cap 0.0\n"
+        "  --calibrate-lineage off|auto|force (off)   --calib-min-bucket N (200)   1.1.1 \"1b\", allo only\n"
         "\n"
         "  --dry-run               print the route and exit\n"
         "\n"
@@ -227,7 +245,13 @@ Cfg parse(int argc, char** argv) {
             c.markers.push_back({name, abspath(it.substr(p + 1))});
         }
         else if (a == "--marker-clean") c.marker_clean = true;
+        else if (a == "--snp-clean") c.snp_clean = true;
+        else if (a == "--snp-clean-diff") c.snp_clean_diff = num(a, val());
+        else if (a == "--no-snp-tie-guard") c.no_snp_tie_guard = true;
+        else if (a == "--lineage-rescue") c.rescue = true;
+        else if (a == "--unassembled-copies") c.unassembled_copies = true;
         else if (a == "--vcf") c.vcf = val();
+        else if (a == "--pop-samples") c.pop_samples = val();
         else if (a == "--sample-lists") many(i, c.sample_lists);
         else if (a == "--phased-fasta") c.phased_fasta = val();
         else if (a == "--msa-snp") c.msa_snp = true;
@@ -237,7 +261,7 @@ Cfg parse(int argc, char** argv) {
         else if (a == "-o" || a == "--out-dir") c.out_dir = val();
         else if (a == "--text") c.text = true;
         else if (a == "--no-text") c.text = false;
-        else if (a == "--aligner") { c.aligner = val(); if (c.aligner != "bowtie2" && c.aligner != "lqmap" && c.aligner != "sa") die("--aligner must be bowtie2, lqmap or sa"); }
+        else if (a == "--aligner") { c.aligner = val(); if (c.aligner != "bowtie2" && c.aligner != "lqmap" && c.aligner != "lqmapper" && c.aligner != "lqmapall" && c.aligner != "sa") die("--aligner must be bowtie2, lqmapper, lqmap, lqmapall or sa"); }
         else if (a == "--salmon") c.salmon = val();
         else if (a == "--max-alignments") c.max_aln = integer(a, val());
         else if (a == "-t" || a == "--threads") c.threads = integer(a, val());
@@ -250,6 +274,9 @@ Cfg parse(int argc, char** argv) {
         else if (a == "--error-rate") c.error_rate = num(a, val());
         else if (a == "--no-chimeric") c.no_chimeric = true;
         else if (a == "--em-accel") { c.em_accel = val(); if (c.em_accel != "none" && c.em_accel != "squarem") die("--em-accel must be none or squarem"); }
+        else if (a == "--em-max-iter") c.em_max_iter = std::to_string(integer(a, val()));   // 1.1.1: passed to the EM
+        else if (a == "--em-min-iter") c.em_min_iter = std::to_string(integer(a, val()));
+        else if (a == "--em-tol") c.em_tol = num(a, val());
         else if (a == "--theta-sum" || a == "--py-sum") {
             std::string s = val();
             if (s == "compensated" || s == "neumaier") c.theta_sum = "neumaier";
@@ -266,6 +293,12 @@ Cfg parse(int argc, char** argv) {
         else if (a == "--p-weight-none") c.pw_none = num(a, val());
         else if (a == "--p-alpha") c.p_alpha = num(a, val());
         else if (a == "--p-floor") c.p_floor = num(a, val());
+        else if (a == "--calibrate-lineage") {
+            c.calibrate_lineage = val();
+            if (c.calibrate_lineage != "off" && c.calibrate_lineage != "auto" && c.calibrate_lineage != "force")
+                die("--calibrate-lineage must be off, auto or force, got " + c.calibrate_lineage);
+        }
+        else if (a == "--calib-min-bucket") { long long x; if (!py_int(val(), x)) die("--calib-min-bucket: not an integer"); c.calib_min_bucket = std::to_string(x); }
         else if (a == "--theta-prior-lr") c.tp_lr = num(a, val());
         else if (a == "--theta-prior-kmer") c.tp_kmer = num(a, val());
         else if (a == "--theta-prior-cap") c.tp_cap = num(a, val());
@@ -274,7 +307,7 @@ Cfg parse(int argc, char** argv) {
         else if (a == "--engine") c.engine = val();
         else if (a == "--em-engine") c.em_engine = val();
         else if (a == "--lqcore" || a == "--theta-threads" || a == "--calib-min-depth" || a == "--calib-det-weight" ||
-                 a == "--em-epsilon" || a == "--em-max-iter" || a == "--em-min-iter" || a == "--em-tol" || a == "--em-ll-tol" ||
+                 a == "--em-epsilon" || a == "--em-ll-tol" ||
                  a == "--cross-cluster") (void)val();       // legacy per-cluster EM / SNP calibration: no effect
         else if (a == "--no-calibrate-snp") {}
         else if (a == "--auto-idxstats")
@@ -290,7 +323,7 @@ Cfg parse(int argc, char** argv) {
     if (c.fasta.empty() || c.clusters.empty() || c.ancestry.empty()) { usage(); die("--fasta, --clusters and --ancestry are required"); }
     if (c.ploidy == "allo" && c.target_ids.empty()) { usage(); die("--target-ids is required (allo)"); }
     // paths
-    for (auto* p : {&c.fasta, &c.gff, &c.clusters, &c.ancestry, &c.orphan, &c.target_ids, &c.vcf, &c.phased_fasta, &c.longread,
+    for (auto* p : {&c.fasta, &c.gff, &c.clusters, &c.ancestry, &c.orphan, &c.target_ids, &c.vcf, &c.pop_samples, &c.phased_fasta, &c.longread,
                     &c.data_dir, &c.out_dir})
         *p = abspath(*p);
     for (auto& s : c.sample_lists) {
@@ -314,14 +347,23 @@ Cfg parse(int argc, char** argv) {
     if (c.gc_bias && c.eff_len == "off") die("--gc-bias corrects effective lengths: not with --eff-len off");
     if (c.ploidy == "allo") {
         bool kmer = !c.ancestors.empty() || !c.markers.empty();
-        if (!kmer && c.vcf.empty() && c.phased_fasta.empty())
+        int n_snp_routes = (!c.vcf.empty() ? 1 : 0) + (!c.pop_samples.empty() ? 1 : 0) + (!c.phased_fasta.empty() ? 1 : 0);
+        if (!kmer && n_snp_routes == 0)
             die("Allopolyploid mode needs at least one lineage route: --ancestor (k-mer), --markers (pre-built k-mer), "
-                "--vcf (population SNP), or --phased-fasta / --msa-snp (MSA SNP).");
-        if (!c.vcf.empty() && !c.phased_fasta.empty()) die("--vcf and --phased-fasta are mutually exclusive (both provide SNP signal). Pick one.");
+                "--vcf (population VCF SNP), --pop-samples (native C++ population SNP), or --phased-fasta / --msa-snp (MSA SNP).");
+        if (n_snp_routes > 1) die("--vcf, --pop-samples and --phased-fasta/--msa-snp are mutually exclusive (pick one SNP route).");
         if (!c.vcf.empty() && c.sample_lists.empty()) die("--vcf requires --sample-lists NAME:path [...]");
         if (!c.vcf.empty() && c.gff.empty()) die("--vcf requires --gff");
     }
     if (c.marker_clean && c.ancestors.empty() && c.markers.empty()) die("--marker-clean needs lineage markers (--ancestor or --markers)");
+    const bool has_lin_ev = !c.ancestors.empty() || !c.markers.empty() || !c.vcf.empty() || !c.pop_samples.empty() || !c.phased_fasta.empty();
+    if (c.rescue && (c.ploidy != "allo" || !has_lin_ev))
+        die("--lineage-rescue needs --ploidy allo and lineage evidence (--ancestor, --markers, --vcf, --pop-samples or --msa-snp)");
+    if (c.unassembled_copies && (c.ploidy != "allo" || !has_lin_ev))
+        die("--unassembled-copies needs --ploidy allo and lineage evidence (--ancestor, --markers, --vcf, --pop-samples or --msa-snp)");
+    if (c.rescue && c.unassembled_copies)
+        die("--lineage-rescue and --unassembled-copies are mutually exclusive (two different mechanisms for the "
+            "same idea -- missing reference copies -- meant to be compared, not combined)");
     return c;
 }
 
@@ -330,11 +372,14 @@ std::string describe(const Cfg& c, const std::string& exe) {
     if (c.aligner == "bowtie2")
         L.push_back("  alignment: bowtie2 (RSEM settings, N not penalised, <= " + std::to_string(c.max_aln) +
                     " alignments/fragment), streamed into quant, no BAM");
-    else if (c.aligner == "lqmap")
-        L.push_back("  alignment: lqmap (built in: exact k-mer seeds, ungapped mismatch count, concordant pairs, candidates within best + 3 mismatches)");
+    else if (c.aligner == "lqmap" || c.aligner == "lqmapper")
+        L.push_back("  alignment: " + c.aligner + " (built in, strict: exact k-mer seeds, ungapped mismatch count, concordant pairs, candidates within best + 3 mismatches)");
+    else if (c.aligner == "lqmapall")
+        L.push_back("  alignment: lqmapall (built in, permissive: terminal overhang soft-clipping, small indels, missing-UTR boundary mate rescue, candidates within best + 3 mismatches)");
     else
         L.push_back("  alignment: sa (" + c.salmon + " selective alignment -> ungapped re-verification, candidates within best + 3 mismatches)");
-    L.push_back("  engine: " + exe + (c.em_accel != "none" ? " | EM acceleration: " + c.em_accel : std::string()));
+    L.push_back("  engine: " + exe + " | EM: " + (c.em_accel.empty() ? std::string("default") : c.em_accel) +
+                (c.em_max_iter.empty() ? std::string() : " --max-iter " + c.em_max_iter) + (c.em_tol.empty() ? std::string() : " --tol " + c.em_tol));
     L.push_back("  EM: global over all genes | eff-len=" + c.eff_len + (c.gc_bias ? " + GC bias" : "") + " | mismatch weighting=" +
                 c.nm_weight + " | identical-sequence pooling=" + (c.no_pool ? "off" : "on"));
     L.push_back("  outputs: <sample>/Global_Theta_Matrix.lqb, <sample>/<sample>.lqres" +
@@ -350,13 +395,15 @@ std::string describe(const Cfg& c, const std::string& exe) {
             r.push_back("ancestor k-mer (" + std::to_string(c.ancestors.size()) + " lineages, " + std::to_string(n) + " progenitor sample(s))");
         }
         if (c.marker_clean) r.push_back("markers cleaned against the reference copies");
-        if (!c.vcf.empty()) r.push_back("population VCF SNP");
+        if (c.rescue) r.push_back("lineage rescue of fragments from copies missing in the reference");
+        if (!c.vcf.empty()) r.push_back(std::string("population VCF SNP") + (c.snp_clean ? " [snp-clean]" : ""));
+        if (!c.pop_samples.empty()) r.push_back(std::string("native C++ population SNP (snpdb-pop)") + (c.snp_clean ? " [snp-clean]" : ""));
         if (!c.phased_fasta.empty()) r.push_back(std::string("MSA SNP") + (c.msa_snp ? " [main fasta]" : " [separate phased CDS]") +
                                                  (c.legacy_lineages ? " [1.0.0 lineage list]" : ""));
         std::string s;
         for (auto& x : r) s += (s.empty() ? "" : ", ") + x;
         L.push_back("  lineage routes: " + s);
-        if ((!c.ancestors.empty() || !c.markers.empty()) && (!c.vcf.empty() || !c.phased_fasta.empty()))
+        if ((!c.ancestors.empty() || !c.markers.empty()) && (!c.vcf.empty() || !c.pop_samples.empty() || !c.phased_fasta.empty()))
             L.push_back("  -> PoE fusion of k-mer + SNP signals");
         L.push_back(std::string("  Theta: ") + (c.longread.empty() ? "k-mer (01)" : "long-read anchored (01_hybrid)"));
     }
@@ -520,10 +567,17 @@ int pipeline_main(int argc, char** argv) {
     // ---- allo: SNP database
     std::string snp_db;
     if (allo && !c.vcf.empty()) {
-        snp_db = data + "/SNP_DB_population.lq.tsv";
+        snp_db = data + (c.snp_clean ? "/SNP_DB_population.clean.lq.tsv" : "/SNP_DB_population.lq.tsv");
         std::vector<std::string> cmd = {exe, "snpdb-vcf", "--vcf", c.vcf, "--gff3", c.gff, "--out", snp_db, "--sample-lists"};
         cmd.insert(cmd.end(), c.sample_lists.begin(), c.sample_lists.end());
-        run_step(cmd, "Step 1a - population SNP DB", snp_db + ".done");
+        if (c.snp_clean) cmd.insert(cmd.end(), {"--snp-clean", "--ancestry", c.ancestry, "--min-af-diff", c.snp_clean_diff});
+        run_step(cmd, "Step 1a - population VCF SNP DB", snp_db + ".done");
+    } else if (allo && !c.pop_samples.empty()) {
+        snp_db = data + (c.snp_clean ? "/SNP_DB_pop_native.clean.lq.tsv" : "/SNP_DB_pop_native.lq.tsv");
+        std::vector<std::string> cmd = {exe, "snpdb-pop", "--mode", "cds", "--ref", c.fasta, "--samples", c.pop_samples,
+                                        "--out", snp_db, "--threads", th};
+        if (c.snp_clean) cmd.insert(cmd.end(), {"--snp-clean", "--ancestry", c.ancestry, "--min-af-diff", c.snp_clean_diff});
+        run_step(cmd, "Step 1a - native population SNP DB (snpdb-pop)", snp_db + ".done");
     } else if (allo && !c.phased_fasta.empty()) {
         snp_db = data + "/SNP_DB_msa.lq.tsv";
         std::vector<std::string> cmd = {exe, "snpdb-msa", "--fasta", c.phased_fasta, "--cluster", c.clusters, "--ancestry", c.ancestry,
@@ -629,18 +683,24 @@ int pipeline_main(int argc, char** argv) {
             logm("[SKIP] Step 00-03 (" + S.name + "): text results of an earlier run");
         } else {
             std::vector<std::string> q = {exe, "quant", "--r1", S.r1, "--r2", S.r2};
-            if (c.aligner == "lqmap") q.insert(q.end(), {"--aligner", "lqmap", "--map-cache", index});
+            const bool is_bm = (c.aligner == "lqmap" || c.aligner == "lqmapper" || c.aligner == "lqmapall");
+            if (is_bm) q.insert(q.end(), {"--aligner", c.aligner, "--map-cache", index});
             else if (c.aligner == "sa") q.insert(q.end(), {"--aligner", "sa", "--salmon-index", index, "--salmon", c.salmon, "--bt2-log", so + "/" + S.name + ".salmon.log"});
             else q.insert(q.end(), {"-x", index, "-k", std::to_string(c.max_aln), "--bt2-log", so + "/" + S.name + ".bowtie2.log"});
             q.insert(q.end(), {"--threads", th, "-a", c.ancestry, "-t", theta, "-o", res, "--nm-weight", c.nm_weight});
-            const bool needs_fasta = c.aligner == "lqmap" || c.aligner == "sa" || c.gc_bias || c.marker_clean;
+            const bool needs_fasta = is_bm || c.aligner == "sa" || c.gc_bias || c.marker_clean;
             if (!c.no_pool) q.insert(q.end(), {"--fasta", c.fasta});
             else if (needs_fasta) q.insert(q.end(), {"--fasta", c.fasta, "--no-pool"});
-            if (c.em_accel != "none") q.insert(q.end(), {"--em-accel", c.em_accel});
+            if (!c.em_accel.empty()) q.insert(q.end(), {"--em-accel", c.em_accel});
+            if (!c.em_max_iter.empty()) q.insert(q.end(), {"--max-iter", c.em_max_iter});
+            if (!c.em_min_iter.empty()) q.insert(q.end(), {"--min-iter", c.em_min_iter});
+            if (!c.em_tol.empty()) q.insert(q.end(), {"--tol", c.em_tol});
             if (c.gc_bias) q.push_back("--gc-bias");
             q.insert(q.end(), {"--theta-prior-lr", c.tp_lr, "--theta-prior-kmer", c.tp_kmer, "--theta-prior-cap", c.tp_cap, "--eff-len", c.eff_len,
                                "--p-weight-specific", c.pw_spec, "--p-weight-conflict", c.pw_conf, "--p-weight-none", c.pw_none,
                                "--p-alpha", c.p_alpha, "--p-floor", c.p_floor});
+            if (allo && c.calibrate_lineage != "off")   // 1.1.1 "1b": meaningless without lineage evidence (auto mode)
+                q.insert(q.end(), {"--calibrate-lineage", c.calibrate_lineage, "--calib-min-bucket", c.calib_min_bucket});
             if (allo) {
                 if (!c.target_ids.empty()) q.insert(q.end(), {"--target-ids", c.target_ids});
                 for (auto& m : marker_paths) q.insert(q.end(), {"--markers", m.first + ":" + m.second});
@@ -651,8 +711,12 @@ int pipeline_main(int argc, char** argv) {
                 if (!snp_db.empty()) {
                     q.insert(q.end(), {"--snp-db", snp_db, "--error-rate", c.error_rate});
                     if (c.no_chimeric) q.push_back("--no-chimeric");
+                    if (c.snp_clean) q.insert(q.end(), {"--snp-clean", "--snp-clean-diff", c.snp_clean_diff});
+                    if (c.no_snp_tie_guard) q.push_back("--no-snp-tie-guard");
                 }
                 if (marker_paths.empty() && snp_db.empty()) logm("[WARN] allo but no marker/SNP signal -> W = M . theta (same as auto)");
+                else if (c.rescue) q.push_back("--lineage-rescue");
+                else if (c.unassembled_copies) q.push_back("--unassembled-copies");
             }
             run_step(q, "Step 00-03 - quant: " + c.aligner + " + lineage + EM (" + S.name + ")", res + ".done");
         }

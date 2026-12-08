@@ -24,13 +24,39 @@ struct Opts {
     bool gc_hist = false;                    // run: collect the fragment GC histogram into the evidence (for a later em --gc-bias)
     int gc_fl_samples = 21;                  // fragment lengths (FLD quantiles) used for the expected GC distribution
     std::string eff_out;                     // 1.1.0: per-target effective lengths actually used by the EM (TSV)
-    int max_iter = 5000, min_iter = 50;
+    int max_iter = 20000, min_iter = 50;    // 1.1.1: 20000 (1.0.0 / 1.1.0: 5000)
     double tol = 1e-3;
     std::string init = "theta";
     double pw_spec = 1.0, pw_conf = 0.0, pw_none = 0.0, p_alpha = 0.0, p_floor = 1e-3;
     double tp_lr = 1.0, tp_kmer = 0.0, tp_cap = 0.0;
     std::string nm_weight = "auto";
-    std::string em_accel = "none";           // none (= em_global.py) | squarem (log-space SQUAREM, monotone)
+    std::string em_accel = "squarem";        // 1.1.1 default: squarem (SQUAREM, monotone) | none (= em_global.py, 1.0.0 / 1.1.0)
+    bool compat100 = false;                  // 1.1.1: LQ_COMPAT_100=1 in the environment -> the EM of 1.0.0 (plain EM,
+                                             //        --max-iter 5000, Final_Theta and EM_LogLik as 1.0.0); tests/run_all.sh
+    bool lineage_legacy = false;             // 1.1.1 "1a": LQ_COMPAT_LINEAGE=1 in the environment (or LQ_COMPAT_100=1
+                                             //        without an explicit LQ_COMPAT_LINEAGE) -> the single global
+                                             //        lineage factor of 1.0.0 / 1.1.0 (no per-cluster grouping); see scan.cpp
+    // 1.1.1 "1b": calibrate the lineage factor from a confusion matrix estimated on uniquely-aligned
+    // fragments of THIS dataset (never cached, never shared across datasets -- see scan.hpp ConfMat/CalibAcc
+    // and article/lq_rethink section 3). off (default): the raw per-target P(lineage|r) of "1a" / 1.0.0-1.1.0.
+    // auto: calibrate, but die() if there are too few uniquely-aligned fragments to fill even one bucket of
+    // --calib-min-bucket (no silent fallback to --p-floor/--p-weight-* -- the user must decide, not the tool).
+    // force: calibrate regardless of how few fragments were gathered (the user's own call, not a recommendation
+    // -- the error message under auto suggests force); die() only if there are truly ZERO usable fragments
+    // (calibration is then not merely thin, it is impossible).
+    std::string calibrate_lineage = "off";   // off | auto | force
+    long long calib_min_bucket = 200;        // --calib-min-bucket: minimum uniquely-aligned fragments per hit-count
+                                             // bucket of the confusion matrix (adjacent hit counts merge until met;
+                                             // the last, open-ended bucket keeps whatever remains even under this)
+    // 1.1.1 "1c": inject each cluster's missing-lineage copies as extra, unpenalized candidates directly into
+    // the scan-time equivalence class (scan.cpp), weighted by the fragment's own continuous marker posterior
+    // -- no Specific threshold, no all-or-nothing move of a whole class (contrast --lineage-rescue, which this
+    // option is mutually exclusive with: the two are structurally different passes over the same idea and are
+    // meant to be compared, not combined). Shares the real candidates' cluster id, so "1a" grouping and "1b"
+    // calibration apply to it exactly like a real member; no separate prior parameter -- EM's own evidence-driven
+    // alpha and the existing <1-fragment Final_Theta floor already handle a thinly-supported virtual target the
+    // same way they handle any other low-evidence cluster member. See article/lq_rethink section 3, "1c".
+    bool unassembled_copies = false;
     bool no_pin = false;                     // EM: do not pin OpenMP threads to CPUs
     std::vector<std::string> parts;          // em --parts: merge evidence of read chunks
     std::string idxstats_out, write_pvals;   // per-reference counts (samtools idxstats format); fused P table
@@ -52,6 +78,11 @@ struct Opts {
     double kmer_alpha = 1.0, spec_thresh = 0.90, error_rate = 0.01, poe_min_weight = 0.05, poe_eps = 1e-6;
     bool no_chimeric = false, no_kmer = false;
     bool marker_clean = false;               // 1.1.0: drop marker k-mers found in reference copies labelled with another lineage
+    bool snp_clean = false;                  // 1.1.2: drop population SNPs contradicting the reference copy's lineage (ILS/introgression)
+    double snp_clean_diff = 0.2;             // 1.1.2: min directional AF_other - AF_own under --snp-clean
+    bool snp_tie_guard = true;               // 1.1.2: neutral SNP channel on cross-lineage min-NM ties (off under LQ_COMPAT_100=1)
+    bool lineage_rescue = false;             // 1.1.1: fragments with a Specific lineage absent from their best candidates go to a
+                                             //        copy of that lineage, or to an unassembled-copy target of the cluster
     std::string debug_kmer, debug_snp, debug_frag;
     std::vector<std::string> unknown;
 };
@@ -156,10 +187,20 @@ struct Model {
     std::vector<std::string> lineages;
     std::vector<int> tlin;
 
+    // 1.1.1 "1c": --unassembled-copies. cl_unassembled[ci * lineages.size() + l] = the target id of cluster
+    // ci's missing-lineage-l virtual copy, or NOCL if lineage l already has a real member in cluster ci (nothing
+    // to create). Built once by create_unassembled_targets(), deterministically from cl_sorted/lineages/tlin,
+    // so independent processes (a quant chunk and the final em merge) that load the same Theta/ancestry/cluster/
+    // lineage inputs always create the same virtual targets in the same order -- Model::fingerprint() mixes in
+    // T/names/tlin, so any mismatch (e.g. one side had the flag on, the other off) is caught by merge_part's
+    // existing "part was made with a different model" check, not silently misaligned.
+    std::vector<uint32_t> cl_unassembled;
+
     void load_theta_ancestry(const Opts& o);       // logs "Theta: ..."
     void set_refs(std::vector<std::string> r, std::vector<long long> l);
     void build_targets(const Opts& o);              // logs "N reference sequences -> T genes", pooling
     void set_lineages(const std::vector<std::string>& lins);
+    void create_unassembled_targets();              // 1.1.1 "1c"; call after set_lineages, before Evidence::init
     uint64_t fingerprint() const;
 };
 
@@ -172,6 +213,10 @@ void merge_part(const std::string& path, const Model& M, Evidence& ev);
 
 // ------------------------------------------------------------------ EM + output (identical to em_global.py)
 void solve_em(const Model& M, Evidence& ev, const Opts& o, double T0);
+// 1.1.1 --lineage-rescue: rewrites the classes that carry a Specific lineage (scan with --lineage-rescue) before the EM.
+// A class whose best candidates (fewest mismatches) contain no copy of its Specific lineage is restricted to the candidates
+// of that lineage; with none, it is counted for the target <cluster>|unassembled_<LINEAGE> (added to the model on demand).
+void apply_lineage_rescue(Model& M, Evidence& ev, const Opts& o);
 void write_idxstats(const std::string& path, const Model& M, const Evidence& ev);
 void log_records(const Evidence& ev, const std::string& note);
 void log_lineage_stats(const LineageStats& st, const std::vector<std::string>& lins, long long n_pv);

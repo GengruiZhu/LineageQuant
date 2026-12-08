@@ -1,4 +1,4 @@
-# LineageQuant 使用说明（v1.1.0）
+# LineageQuant 使用说明（v1.1.2）
 
 多倍体亚基因组 / 等位拷贝表达定量软件。作者：Yi Chen, Gengrui Zhu
 
@@ -46,7 +46,11 @@ LineageQuant 定量多倍体里"每个亚基因组 / 等位拷贝"的表达量�
   全基因组矩阵之后用 `lq matrix` 生成，与 1.0.0 的 Step 04 输出同一个文件。
 - **快得多**：POJ2878 root（约 3,800 万对 reads，32 线程）1.0.0 Python 引擎 6 小时，1.1.0 约 1 小时；
   用 `--aligner lqmap --em-accel squarem` 一个 POJ 组织 15–30 分钟。
-- **新增、默认关闭的选项**：`--eff-len fld`、`--gc-bias`、`--marker-clean`、`matrix --tpm-length eff`（第 5 节）。
+- **新增、默认关闭的选项**：`--eff-len fld`、`--gc-bias`、`--marker-clean`、`matrix --tpm-length eff`（1.1.0）；`--lineage-rescue`、`--unassembled-copies`（1.1.1）；
+- **v1.1.2 核心升级**：
+  - **自带比对器提速 2.81× 与双模式**：`--aligner lqmapper`（兼容别名 `lqmap`，严格端到端无空位）与 `--aligner lqmapall`（宽松模式，支持末端悬垂软截断、±3 bp 小缺失/插入、缺失 UTR 边界配对挽救），共享同一索引缓存。
+  - **原生 C++ 群体 SNP 建库器 `lq snpdb-pop`**：零外部依赖（无需 `minimap2`/`samtools`/`bcftools`、零 BAM），默认 `--mode cds`（高速 CDS 靶向建库，自动处理跨外显子-内含子边界的 WGS reads，支持 `--ref R3:R3.fa --ref S1:S1.fa` 单遍多亚基因组比对），同时支持 **`--mode genome` 全基因组建库**（分块限内存 `--chunk-mb`，覆盖编码区 + 非编码区/调控区，输出标准 VCF 4.2 + 可选 `--per-sample-vcf` + 可选 `--gff3` 同步投影 `#LQSNP`）。
+  - **群体 SNP 全链路精度修复**：修复 `lq snpdb-vcf` 负链基因 `REF/ALT` 未互补的 bug；新增方向性 `--snp-clean`（过滤谱系矛盾/ILS 位点）；内置跨谱系 `min_nm` 平局免疫（默认开启，`--no-snp-tie-guard` 或 `LQ_COMPAT_100=1` 关闭）。
 
 ### 定量方式（沿用 1.0.0）
 
@@ -64,13 +68,13 @@ LineageQuant 定量多倍体里"每个亚基因组 / 等位拷贝"的表达量�
 ## 1. 安装
 
 ```bash
-cd /path/to/LineageQuant_v1.1.0       # 解压后的目录（里面有 build.sh、src/、tests/）
+cd /path/to/LineageQuant_v1.1.2       # 解压后的目录（里面有 build.sh、src/、tests/）
 conda env create -f environment.yml   # 外部工具 + 编译器（推荐；也可以自己装）
 conda activate lineagequant
 bash build.sh                         # 编译 -> bin/lq、bin/lineagequant、bin/lqcore（同一程序；需要 GCC >= 7 和 zlib）
 export PATH=$PWD/bin:$PATH            # 写进 ~/.bashrc 或作业脚本
 
-lq version                  # 应输出: lq 1.1.0
+lq version                  # 应输出: lq 1.1.2
 lq run --help
 ```
 
@@ -82,10 +86,10 @@ lq run --help
 别人怎么装（两种方式，结果相同）：
 
 - **从源码编译**（上面这样）：需要 GCC ≥ 7 和 zlib，十几秒。
-- **直接下载编好的程序**：GitHub release 里的 `lq-1.1.0-linux-x86_64-static.tar.gz`（`bash build.sh --static`
+- **直接下载编好的程序**：GitHub release 里的 `lq-1.1.2-linux-x86_64-static.tar.gz`（`bash build.sh --static`
   编出来的完全静态程序，不依赖 glibc / libstdc++ / zlib；x86-64 Linux、内核 ≥ 3.2、CPU 支持 SSE4.2/POPCNT
   ——2009 年以后的 x86-64 服务器 CPU 都满足）。解压后里面是 `lq`、`lineagequant`、`lqcore`（同一文件的硬链接）：
-  `tar xzf lq-1.1.0-linux-x86_64-static.tar.gz && export PATH=$PWD/lq-1.1.0-linux-x86_64-static:$PATH`。
+  `tar xzf lq-1.1.2-linux-x86_64-static.tar.gz && export PATH=$PWD/lq-1.1.2-linux-x86_64-static:$PATH`。
   外部工具仍按下表自己装（或 `conda env create -f environment.yml`）。
 
 外部工具（按路线需要；`lq run` 会检查本次路线要用的工具，缺哪个就报哪个，例如
@@ -100,7 +104,7 @@ lq run --help
 | samtools | `--longread`（读长读 BAM） |
 | minimap2 | 生成长读 BAM |
 
-`--aligner lqmap` 不需要任何外部工具。
+`--aligner lqmapper` / `lqmap` / `lqmapall` 以及 `lq snpdb-pop` **不需要任何外部工具**。
 
 建等位簇的工具（GraphAllele / AlleleFinder / jcvi 等）不在依赖里。自己产出等位簇后，用
 `lq normalize-clusters` 标准化（见第 6 节）。
@@ -128,10 +132,10 @@ lq run --fasta mRNA.fa --clusters clusters.tsv --ancestry ancestry.tsv --target-
 应输出类似：
 
 ```
-[LineageQuant 1.1.0] resolved route:
+[LineageQuant 1.1.2] resolved route:
 ploidy: allo
   alignment: bowtie2 (RSEM settings, N not penalised, <= 200 alignments/fragment), streamed into quant, no BAM
-  engine: /path/to/LineageQuant_v1.1.0/bin/lq.20261027_090000
+  engine: /path/to/LineageQuant_v1.1.2/bin/lq.20261207_160918
   EM: global over all genes | eff-len=eff | mismatch weighting=auto | identical-sequence pooling=on
   outputs: <sample>/Global_Theta_Matrix.lqb, <sample>/<sample>.lqres + the 1.0.0 text files (written after each sample, not timed)
   lineage routes: ancestor k-mer (2 lineages, 2 progenitor sample(s))
@@ -168,9 +172,10 @@ ploidy: allo
   `Chr01 ~ chr1 ~ CHR_01` → 长度相差 ≤ 0.5% 且唯一）；链为 `?` 的特征丢掉。
 - `--markers NAME:fasta`：预建血统 marker，跳过 KMC 建库。NAME 要与 `--ancestry` 的血统名一致；
   marker 的 k-mer 长度须与 `--lineage-kmer` 一致。
-- `--vcf FILE` + `--sample-lists NAME:file ...` + `--gff`：群体 VCF（纯文本或 bgzip，不支持 BCF），每个血统一个样本名文件。
+- `--vcf FILE` + `--sample-lists NAME:file ...` + `--gff`：外部群体 VCF 路线（纯文本或 bgzip，不支持 BCF），每个血统一个样本名文件。
+- `--pop-samples MANIFEST.tsv`：原生 C++ 群体 SNP 路线（1.1.2 新增，自动调用 `lq snpdb-pop --mode cds`，零外部工具、零 BAM）。manifest 为制表符分隔：`sample_id<TAB>lineage<TAB>r1.fq[.gz][<TAB>r2.fq[.gz]]`。
 - `--msa-snp`：MSA SNP 路线，直接用主 `--fasta`（主转录组已含所有等位拷贝时用这个）；
-  `--phased-fasta FILE` 只在等位拷贝 CDS 在单独文件里时用。两者互斥，也都与 `--vcf` 互斥。
+  `--phased-fasta FILE` 只在等位拷贝 CDS 在单独文件里时用。`--vcf`、`--pop-samples` 与 `--msa-snp`/`--phased-fasta` 三者互斥。
 
 **marker 的来源**：血统 marker 必须来自独立于参考组装的序列（祖先基因组 / 转录组）。不要用参考转录组本身
 "按亚基因组相减"来造 marker 再拿去救参考里缺失的拷贝：犬蔷薇留出实验里，从缺拷贝的参考重建的 marker
@@ -266,8 +271,14 @@ lq em -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --fasta mRNA.fa --par
 | `--ploidy {auto,allo}` | auto = 同源（只拷贝级）；allo = 异源（血统分配）。默认 allo |
 | `--ancestor NAME:fa,gff` | 祖先基因组（可重复） |
 | `--markers NAME:fasta` | 预建血统 marker（可重复） |
-| `--marker-clean` | （1.1.0，默认关）去掉在"另一血统"的参考拷贝里出现过的 marker k-mer；参考里没有的 k-mer 保留。见下 |
-| `--vcf` / `--sample-lists NAME:file` / `--gff` | 群体 VCF 路线 |
+| `--marker-clean` | （1.1.0，默认关）去掉在“另一血统”的参考拷贝里出现过的 marker k-mer；参考里没有的 k-mer 保留。见下 |
+| `--vcf` / `--sample-lists NAME:file` / `--gff` | 外部群体 VCF 路线 |
+| `--pop-samples FILE` | （1.1.2）原生 C++ 群体 SNP 路线（自动调用 `lq snpdb-pop --mode cds`，无需外部比对/变异软件） |
+| `--snp-clean` / `--snp-clean-diff X` | （1.1.2，默认关 / 默认阈值 `0.2`）对照 `--ancestry` 过滤群体 SNP 中方向矛盾/ILS 位点（`AF_other - AF_own < diff`）及 `0.5` 回退位点 |
+| `--no-snp-tie-guard` | （1.1.2，默认开）关闭跨谱系 `min_nm` 平局免疫（保守区多拷贝等错配打平时抑制 SNP 偏置；`LQ_COMPAT_100=1` 下自动关闭） |
+| `--lineage-rescue` | （1.1.1，默认关）Specific 血统不在最佳比对候选中的片段，改派至该血统候选或 `<cluster>\|unassembled_<LINEAGE>` |
+| `--unassembled-copies` | （1.1.1，默认关）扫描期以连续血统后验为每簇缺失血统注入虚拟候选（与 `--lineage-rescue` 互斥） |
+| `--calibrate-lineage {off,auto,force}` / `--calib-min-bucket N` | （1.1.1，默认 `off` / `200`）用本样本唯一比对片段在线校准血统混淆矩阵（支持 `--aligner lqmapper/lqmap/lqmapall` 与 `--sam-in FILE`） |
 | `--phased-fasta FILE` / `--msa-snp` | MSA SNP 路线 |
 | `--legacy-lineages` | MSA SNP 库用 1.0.0 的血统列表（只为复现 1.0.0；见第 8 节） |
 | `--longread FILE` | 长读长 BAM |
@@ -279,7 +290,7 @@ lq em -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --fasta mRNA.fa --par
 
 | 参数 | 说明 |
 |---|---|
-| `--aligner {bowtie2,lqmap,sa}` | 默认 bowtie2（RSEM 参数，N 不罚分，输出流式读入）；lqmap = 自带（同样规则，快）；sa = Salmon 提候选、再验证 |
+| `--aligner {bowtie2,lqmapper,lqmap,lqmapall,sa}` | 默认 `bowtie2`（RSEM 参数，N 不罚分，流式读入）；`lqmapper`（别名 `lqmap`）= 自带严格端到端无空位比对器（同规则、零外部依赖）；`lqmapall` = 自带宽松比对器（5'/3' 末端悬垂软截断、±3 bp 小 indel、缺失 UTR 边界配对挽救，共享同一索引）；`sa` = Salmon 提候选再验证 |
 | `--max-alignments N` | bowtie2 每个片段最多报几个比对（默认 200） |
 | `--salmon PATH` | `--aligner sa` 用的 salmon |
 
@@ -292,7 +303,8 @@ EM（Step 03）：
 | `--nm-weight {auto,off,λ}` | 按错配数加权，默认 auto；off = 候选一视同仁；也可直接给 λ（0–1） |
 | `--eff-len {eff,fld,len,off}` | 有效长度。eff（默认，1.0.0）= 长度 − 平均片段长 + 1；fld（1.1.0）= 长度 − 观测片段长分布截断到该长度后的均值 + 1（kallisto / Salmon 的做法） |
 | `--gc-bias` | （1.1.0，默认关）片段 GC 偏好校正，见下 |
-| `--em-accel {none,squarem}` | none（默认）= 1.0.0 的 EM；squarem = 加速，结果差在收敛容差量级 |
+| `--em-accel {squarem,none}` | `squarem`（1.1.1 起默认）= SQUAREM 加速，收敛至同一极大值；`none` = 1.0.0 朴素 EM |
+| `--em-max-iter N` / `--em-min-iter N` / `--em-tol X` | 最大迭代（默认 `20000`；`LQ_COMPAT_100=1` 下 `5000`）/ 最小迭代（`50`）/ 收敛容差（`1e-3`） |
 | `--no-pool-identical` | 不合并序列完全相同的基因 |
 | `--p-weight-specific / -conflict / -none` | 按血统证据状态给血统概率加指数权重（默认 1 / 0 / 0） |
 | `--p-alpha`、`--p-floor` | 血统概率向均匀收缩的强度（默认 0）与下限（默认 1e-3） |
@@ -333,9 +345,77 @@ EM（Step 03）：
 
 ---
 
-## 6. 其他命令
+## 6. 全部算子（子命令）与独立调用示例
 
-都在同一个程序里，`lq <命令> -h` 看各自的参数。
+所有算子均集成在单一可执行文件 `lq`（同 `lineagequant` / `lqcore`）中，`lq <命令> -h` 可查看完整帮助。
+
+| 类别 | 命令 | 功能 |
+|---|---|---|
+| 流程与定量 | `lq run` | 全流程自动路由（建库 + Theta + 每样本定量） |
+| 流程与定量 | `lq quant`（= `lqcore run`） | 单样本一步完成比对 → 血统证据 → EM（支持 `--chunk i/N --part-out` 分块） |
+| 流程与定量 | `lq theta` | Step 01 簇内唯一 k-mer 计算每拷贝先验 Theta |
+| 流程与定量 | `lq markers` | 预建并缓存共享血统 k-mer 索引（支持 `--marker-clean`） |
+| 流程与定量 | `lq em` | 从 SAM/BAM 或多节点 `--parts` 运行全局 EM |
+| 流程与定量 | `lq map` | 独立运行自带比对器（`lqmapper` / `lqmap` / `lqmapall`），向 stdout 输出标准 SAM |
+| 流程与定量 | `lq lrpick` / `lq lrcount` | 长读长分子去重与每等位拷贝分子计数（Step 00b） |
+| 参考建库 | `lq normalize-clusters` | 标准化第三方建簇结果，生成 `clusters.tsv` / `ancestry.tsv` / `orphans.tsv` |
+| 参考建库 | `lq extract-transcripts` | 祖先基因组 + GFF → 转录本 FASTA（自动匹配染色体名） |
+| 参考建库 | `lq build-markers` | KMC 构建血统特异 k-mer marker（`ancestor` / `ancestor_x_poly` / `poly`） |
+| 参考建库 | `lq snpdb-msa` | 基于簇内多序列比对（MAFFT）构建固定差异 SNP 库 |
+| 参考建库 | `lq snpdb-vcf` | 从外部群体 VCF + GFF3 投影构建 `#LQSNP` 群体 SNP 库（1.1.2 支持负链互补、`--feature auto`、`--snp-clean`） |
+| 参考建库 | `lq snpdb-pop` | **（1.1.2 新增）原生 C++17 群体 SNP 建库器**（零外部依赖、零 BAM；默认 `--mode cds`，并支持 `--mode genome` 全基因组建库） |
+| 后处理 | `lq matrix` | 从 `.lqres` 或 1.0.0 文本输出汇总队列表达矩阵（RawReads + TPM） |
+| 后处理 | `lq export` | 将二进制 `.lqres` / `.lqb` 转为 1.0.0 文本 TSV 文件 |
+| 工具 | `lq version` | 打印程序名与版本号 |
+
+### 6.1 `lq snpdb-pop`（原生 C++ 群体 SNP 建库器，默认 CDS + 支持全基因组）
+
+直接从亲本群体 WGS 或 RNA-seq FASTQ（双端或单端，纯文本或 `.gz`）检测双等位 SNV，无需 `minimap2` / `samtools` / `bcftools` / `GATK`，不产生 BAM，任意线程数（`-t 1` 与 `-t N`）输出严格一致。
+
+```bash
+# 1) 默认 --mode cds：多单倍体亚基因组单遍快速建库 + 方向性 --snp-clean
+lq snpdb-pop \
+  --ref R3:R3.fa --ref R4:R4.fa --ref S1:S1.fa --ref S2:S2.fa \
+  --gff3 R3:R3.gff3 --gff3 R4:R4.gff3 --gff3 S1:S1.gff3 --gff3 S2:S2.gff3 \
+  --samples samples.tsv --ancestry ancestry.tsv --snp-clean \
+  --out SNP_DB_population.clean.lq.tsv --vcf-out pop_cds.vcf -t 16
+
+# 2) --mode genome：全基因组（编码区 + 非编码/内含子/基因间区）分块限内存建库，同时输出 VCF 4.2 与 #LQSNP
+lq snpdb-pop --mode genome \
+  --ref genome.fa --gff3 ref.gff3 --samples samples.tsv \
+  --chunk-mb 64 --per-sample-vcf \
+  --vcf-out pop_wholegenome.vcf --out SNP_DB_cds.lq.tsv -t 16
+
+# 3) --mode genome + --bed：限定自定义靶向区域（如启动子、调控区、特定区间）
+lq snpdb-pop --mode genome \
+  --ref genome.fa --bed target_regions.bed --samples samples.tsv \
+  --vcf-out pop_targets.vcf -t 16
+```
+
+主要参数：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--mode cds\|genome` | `cds` | `cds`：CDS/转录本靶向（自动软截断跨外显子-内含子 WGS 悬垂）；`genome`：全基因组分块检测（编码 + 非编码区） |
+| `--ref [GROUP:]FASTA` | 必填 | 参考 FASTA（可重复；带 `GROUP:` 前缀时各亚基因组独立比对、单遍扫 FASTQ） |
+| `--gff3 [GROUP:]FILE` | 可选 | GFF3 注释（可重复）；`cds` 模式下实时提取剪接 CDS/外显子，`genome` 模式下同步将编码区 SNP 投影为 `#LQSNP`（含负链互补） |
+| `--feature auto\|cds\|exon` | `auto` | GFF3 特征选择（`auto` = 每条转录本有 CDS 用 CDS，否则用 exon） |
+| `--bed FILE` | 可选 | `genome` 模式下的 BED3+ 目标掩码（省略即全基因组检测） |
+| `--samples MANIFEST.tsv` | 二选一 | 样本表：`sample_id<TAB>lineage<TAB>r1.fq[.gz][<TAB>r2.fq[.gz]]` |
+| `--sample LIN:ID:R1[,R2]` | 二选一 | 命令行直接添加单个样本（可重复） |
+| `--out FILE` / `--vcf-out FILE` | 至少给一 | 输出 `#LQSNP` 群体 SNP 库 / 标准 VCF 4.2（可同时输出） |
+| `--per-sample-vcf` | 关 | VCF 输出逐样本 `GT:DP:AD` 列（默认按谱系汇总 `GT:DP:AD:NC`） |
+| `--snp-clean --ancestry FILE` | 关 | 过滤 `--out` 中方向矛盾/ILS 位点（`AF_other - AF_own < diff`）与 `0.5` 回退位点 |
+| `--min-dp` / `--max-dp` | `3` / `200` | 单样本位点深度过滤区间 |
+| `--min-called` / `--min-alt-reads` | `3` / `3` | 每谱系最少有效检出样本数（不足回退 `0.5`）/ 汇总 ALT 最少支持 reads |
+| `--min-qual` / `--min-af-diff` | `20` / `0.0` | 最低碱基 Phred 质量 / 最小谱系间 AF 差（`--snp-clean` 下默认 `0.2`） |
+| `--max-third-allele` / `--no-half-fallback` | `0.05` / 关 | 双等位第三碱基上限 / 丢弃任意谱系未达 `--min-called` 的位点 |
+| `--k` / `--w` / `--max-occ` | `19/9` (`cds`), `21/11` (`genome`), `100` | Minimizer k-mer、窗口长度及重复种子上限 |
+| `--min-match` / `--max-mm-frac` | `45` / `0.08` | 局部比对最短匹配长度（bp）与最大错配比例 |
+| `--min-mapq-diff` / `--max-ins` / `--edge-trim` | `2` / `1000` / `3` | 唯一最佳比对优势阈值、最大 FR 插入片段长、软截断末端裁剪（bp） |
+| `--max-reads N` / `--chunk-mb N` / `-t N` | `0` / `256` (`cds`), `64` (`genome`) / `8` | 单样本最大读段上限（`0` 不限）、分块内存预算（MB）、线程数 |
+
+### 6.2 其他独立算子
 
 **normalize-clusters**：把建簇工具的输出标准化。
 
@@ -357,28 +437,33 @@ lq normalize-clusters \
 lq extract-transcripts --fasta ancA.fa --gff ancA.gff --workdir work --out A_tx.fa --id-prefix A
 ```
 
-**build-markers**：只构建血统 k-mer，不跑全流程。
+**build-markers / markers**：构建血统 k-mer marker 与共享二进制索引缓存。
 
 ```bash
 lq build-markers \
   --lineage A:ancestorA_transcript.fa --lineage D:ancestorD_transcript.fa \
-  -o markers_out -k 31 -t 16
+  -o markers_out -k 31 -t 16 [--polyploid A:polyA.fa --polyploid D:polyD.fa]
+lq markers --markers A:markers_out/A.fasta --markers D:markers_out/D.fasta \
+  --kmer-len 31 --marker-cache data/lqcore_markers.k31.clean.bin \
+  --marker-clean --fasta mRNA.fa -a ancestry.tsv --threads 16
 ```
 
-输出 `markers_out/A.fasta`、`markers_out/D.fasta`，之后 `run` 用 `--markers` 复用。
-`--polyploid NAME:FASTA` 与 `--mode {ancestor,ancestor_x_poly,poly}` 可以要求 marker
-在多倍体自己的各亚基因组转录本之间也是特异的（给了 `--polyploid` 时默认 ancestor_x_poly，否则 ancestor）。
-
-**snpdb-msa / snpdb-vcf**：只建 SNP 库（`run` 会自动调用）。
+**snpdb-msa / snpdb-vcf**：从多序列比对或外部群体 VCF 构建 SNP 库（`run` 会自动调用）。
 
 ```bash
 lq snpdb-msa --fasta mRNA.fa --cluster clusters.tsv --ancestry ancestry.tsv --out SNP_DB_msa.lq.tsv --threads 16
-lq snpdb-vcf --vcf pop.vcf.gz --gff3 genome.gff3 --sample-lists A:A.txt D:D.txt --out SNP_DB_population.lq.tsv
+lq snpdb-vcf --vcf pop.vcf.gz --gff3 genome.gff3 --sample-lists A:A.txt D:D.txt \
+  --feature auto --snp-clean --ancestry ancestry.tsv --out SNP_DB_population.lq.tsv
 ```
 
-**export**：二进制 → 1.0.0 的文本文件（逐字节相同）。
+`snpdb-vcf` 在 1.1.2 中默认对负链（`-`）转录本做 `REF`/`ALT` 碱基互补（`--no-strand-flip` 或 `LQ_COMPAT_100=1` 还原旧行为），默认 `--feature auto`（有 CDS 用 CDS，否则用 exon），并支持 `--no-half-fallback` 与 `--snp-clean --ancestry`。
+
+**map / lrcount / export**：
 
 ```bash
+lq map --fasta mRNA.fa --r1 S_1.fq.gz --r2 S_2.fq.gz --aligner lqmapper --map-cache data/lqmap.k21.bin --threads 16 > S.sam
+lq map --fasta cds.fa  --r1 S_1.fq.gz --r2 S_2.fq.gz --aligner lqmapall --map-cache data/lqmap.k21.bin --threads 16 > S.sam
+lq lrcount --bam longreads.bam -o LongRead_Counts.tsv --threads 8
 lq export results/S1/S1.lqres                     # -> EM_Final_Expression.tsv, S1.idxstats.tsv, S1.efflen.tsv
 lq export results/S1/Global_Theta_Matrix.lqb      # -> Global_Theta_Matrix.tsv
 ```
@@ -471,8 +556,7 @@ lq export results/S1/Global_Theta_Matrix.lqb      # -> Global_Theta_Matrix.tsv
 用 `--aligner lqmap`（比对规则相同，快好几倍），再加 `--em-accel squarem`。
 
 **Q：有一部分片段没被计数？**
-比对是端到端的且要求两端成对：一端落在注释转录本之外（未注释的同工型、UTR 延伸）的片段不计数。
-请尽量提供完整的转录组（每个等位拷贝一条记录）。
+默认比对（`bowtie2` 和 `lqmapper`）是端到端的且要求两端成对：一端落在注释转录本之外（未注释的同工型、UTR 延伸）的片段不计数。若注释不完整或仅有 CDS，可切换 `--aligner lqmapall`（支持末端悬垂软截断、±3 bp 小 indel 与缺失 UTR 边界配对挽救）。
 
 **Q：Theta k-mer 和血统 k-mer 有什么区别？**
 `--kmer`（默认 21）区分簇内拷贝、给 EM 初值，两种倍性都用；`--lineage-kmer`（默认 31）区分血统，只异源用。

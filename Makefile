@@ -1,4 +1,4 @@
-# LineageQuant 1.1.0 (C++17, OpenMP, zlib) -> bin/lq (= bin/lineagequant) + bin/lqcore    (bash build.sh does this safely)
+# LineageQuant 1.1.2 (C++17, OpenMP, zlib) -> bin/lq (= bin/lineagequant) + bin/lqcore    (bash build.sh does this safely)
 #   make                      portable build (SSE4.2/POPCNT: runs on every node of the cluster)
 #   make ARCHFLAGS=-march=native    tuned for the build machine (only if all compute nodes share its CPU)
 #   make CXX=g++-12           choose a compiler (GCC >= 7 or clang >= 6 for C++17)
@@ -11,7 +11,7 @@ CXXFLAGS  := -O3 -std=c++17 -ffp-contract=off -Wall -Wextra -Wno-unused-paramete
 LDFLAGS   := -fopenmp $(STATIC) $(EXTRA_LDFLAGS)
 LDLIBS    := -lz
 
-SRC = src/main.cpp src/em.cpp src/run.cpp src/model.cpp src/lineage.cpp src/scan.cpp src/theta.cpp src/lqmap.cpp src/longread.cpp src/tools.cpp src/prep.cpp src/pipeline.cpp
+SRC = src/main.cpp src/em.cpp src/run.cpp src/model.cpp src/lineage.cpp src/scan.cpp src/theta.cpp src/lqmap.cpp src/longread.cpp src/tools.cpp src/prep.cpp src/popcall.cpp src/pipeline.cpp
 HDR = src/binio.hpp src/prep.hpp src/proc.hpp src/lqmap.hpp src/common.hpp src/model.hpp src/sam.hpp src/lineage.hpp src/scan.hpp
 OBJ = $(SRC:.cpp=.o)
 

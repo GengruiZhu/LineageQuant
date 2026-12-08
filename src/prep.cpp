@@ -485,12 +485,24 @@ namespace {
 void vcf_usage() {
     std::fprintf(stderr,
                  "usage: lq snpdb-vcf --vcf POP.vcf[.gz] --gff3 REF.gff3 --sample-lists NAME:FILE [NAME:FILE ...]\n"
-                 "                              --out SNP_DB_population.lq.tsv [--min_dp 3] [--min_called 3] [--max_dp 200]\n"
-                 "                              [--min_af_diff 0]\n"
+                 "                              --out SNP_DB_population.lq.tsv [--min-dp 3] [--min-called 3] [--max-dp 200]\n"
+                 "                              [--min-af-diff 0] [--feature auto|cds|exon|both]\n"
+                 "                              [--no-half-fallback] [--no-strand-flip] [--snp-clean --ancestry FILE]\n"
                  "  biallelic SNVs projected from genome to transcript coordinates (GFF3 CDS/exon features);\n"
-                 "  per lineage: allele frequency = alt / (ref + alt) of the AD of its samples with min_dp <= DP <= max_dp\n"
-                 "  (0.5 with fewer than min_called such samples). Same database as build_snp_vcf.py + export_snp_db.py\n"
-                 "  --mode population of LineageQuant 1.0.0. Plain or gzip/bgzip VCF (not BCF).\n");
+                 "  1.1.2 fixes minus-strand REF/ALT base complementation (disable with --no-strand-flip or LQ_COMPAT_100=1),\n"
+                 "  defaults --feature auto (CDS when present per transcript, else exon; 'both' under LQ_COMPAT_100=1),\n"
+                 "  and supports --snp-clean --ancestry FILE to drop directional ILS/contradictory sites.\n"
+                 "  Plain or gzip/bgzip VCF (not BCF).\n");
+}
+static inline char comp_nt(char c) {
+    switch (toupper((unsigned char)c)) {
+        case 'A': return 'T';
+        case 'T': return 'A';
+        case 'C': return 'G';
+        case 'G': return 'C';
+        case 'N': return 'N';
+        default: return c;
+    }
 }
 struct Ival {
     int64_t s, e, off;
@@ -509,7 +521,12 @@ int32_t fmt_int(std::string_view v, bool& ok) {
 }  // namespace
 
 int snpdb_vcf_main(int argc, char** argv) {
-    std::string vcf, gff, out;
+    const bool compat100 = getenv("LQ_COMPAT_100") && std::string(getenv("LQ_COMPAT_100")) == "1";
+    std::string vcf, gff, out, ancestry;
+    std::string feature = compat100 ? "both" : "auto";
+    bool strand_flip = !compat100;
+    bool no_half_fallback = false;
+    bool snp_clean = false;
     std::vector<std::string> lists;
     long long min_dp = 3, min_called = 3, max_dp = 200;
     double min_af_diff = 0.0;
@@ -529,11 +546,32 @@ int snpdb_vcf_main(int argc, char** argv) {
         else if (a == "--min_called" || a == "--min-called") min_called = std::atoll(need().c_str());
         else if (a == "--max_dp" || a == "--max-dp") max_dp = std::atoll(need().c_str());
         else if (a == "--min_af_diff" || a == "--min-af-diff") { if (!py_float(need(), min_af_diff)) die("--min_af_diff: not a number"); }
+        else if (a == "--feature") feature = lower_ascii(need());
+        else if (a == "--no-strand-flip") strand_flip = false;
+        else if (a == "--strand-flip") strand_flip = true;
+        else if (a == "--no-half-fallback") no_half_fallback = true;
+        else if (a == "--snp-clean") snp_clean = true;
+        else if (a == "--ancestry" || a == "-a") ancestry = need();
         else if (a == "-h" || a == "--help") { vcf_usage(); return 0; }
         else { vcf_usage(); die("unknown argument " + a); }
     }
     if (vcf.empty() || gff.empty() || out.empty() || lists.empty()) { vcf_usage(); die("--vcf, --gff3, --sample-lists and --out are required"); }
+    if (feature != "auto" && feature != "cds" && feature != "exon" && feature != "both") die("--feature must be auto|cds|exon|both");
+    if (snp_clean && ancestry.empty()) die("--snp-clean requires --ancestry FILE");
+    if (snp_clean && min_af_diff == 0.0) min_af_diff = 0.2;
     const double T0 = wall();
+    std::unordered_map<std::string, std::string> tx_anc;
+    if (!ancestry.empty()) {
+        LineReader ard(ancestry);
+        std::string_view al;
+        while (ard.next(al)) {
+            auto p = split_tab(py_strip(al));
+            if (p.size() < 2 || p[0] == "GeneID" || p[0].rfind("#", 0) == 0) continue;
+            tx_anc[std::string(p[0])] = upper(p[1]);
+            tx_anc.emplace(std::string(before_dot(p[0])), upper(p[1]));
+        }
+        logm("[INFO] loaded " + commas((long long)tx_anc.size()) + " ancestry entries for --snp-clean");
+    }
     std::map<std::string, std::unordered_set<std::string>> groups;   // sorted names
     for (auto& it : lists) {
         size_t c = it.find(':');
@@ -553,11 +591,12 @@ int snpdb_vcf_main(int argc, char** argv) {
     }
 
     // ---- genome -> transcript coordinates (build_genomic_to_transcript_map, as intervals)
-    logm("[STEP 1] Projecting genomic->transcript coordinates...");
+    logm("[STEP 1] Projecting genomic->transcript coordinates (feature=" + feature +
+         ", strand_flip=" + std::string(strand_flip ? "on" : "off") + ")...");
     struct TxKey { std::string chrom, tx, strand; };
     std::vector<TxKey> keys;
     std::map<std::tuple<std::string, std::string, std::string>, uint32_t> kix;
-    std::vector<std::vector<std::pair<int64_t, int64_t>>> exons;
+    std::vector<std::vector<std::pair<int64_t, int64_t>>> exons_cds, exons_ex;
     {
         LineReader rd(gff);
         std::string_view l;
@@ -567,6 +606,8 @@ int snpdb_vcf_main(int argc, char** argv) {
             if (p.size() < 9) continue;
             std::string ty = lower_ascii(p[2]);
             if (ty != "cds" && ty != "exon") continue;
+            if (feature == "cds" && ty != "cds") continue;
+            if (feature == "exon" && ty != "exon") continue;
             long long st, en;
             if (!py_int(p[3], st) || !py_int(p[4], en)) die("GFF: bad coordinates: " + std::string(l.substr(0, 100)));
             std::string tx;
@@ -588,9 +629,12 @@ int snpdb_vcf_main(int argc, char** argv) {
                 id = (uint32_t)keys.size();
                 kix.emplace(key, id);
                 keys.push_back({std::string(p[0]), tx, std::string(p[6])});
-                exons.emplace_back();
+                exons_cds.emplace_back();
+                exons_ex.emplace_back();
             } else id = it->second;
-            exons[id].emplace_back(st, en);
+            if (feature == "both") exons_cds[id].emplace_back(st, en);
+            else if (ty == "cds") exons_cds[id].emplace_back(st, en);
+            else exons_ex[id].emplace_back(st, en);
         }
     }
     std::unordered_map<std::string, std::vector<Ival>> ivs;   // chrom -> intervals
@@ -598,7 +642,8 @@ int snpdb_vcf_main(int argc, char** argv) {
     std::unordered_map<std::string, uint32_t> txix;
     long long npos = 0;
     for (uint32_t k = 0; k < keys.size(); ++k) {
-        auto ex = exons[k];
+        auto ex = !exons_cds[k].empty() ? exons_cds[k] : exons_ex[k];
+        if (ex.empty()) continue;
         const bool minus = keys[k].strand == "-";
         if (minus) std::stable_sort(ex.begin(), ex.end(), [](auto& a, auto& b) { return a.first > b.first; });
         else std::stable_sort(ex.begin(), ex.end(), [](auto& a, auto& b) { return a.first < b.first; });
@@ -636,7 +681,10 @@ int snpdb_vcf_main(int argc, char** argv) {
     long long n_total = 0, n_cds = 0, n_entries = 0;
     SnpDb db;
     std::vector<int32_t> dp, ad;
-    std::vector<std::pair<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, int64_t>>> hits;   // ((key, rank), (tx, tpos))
+    struct VHit { uint32_t key, rank, tx; int64_t tpos; bool minus; };
+    std::vector<VHit> hits;
+    std::vector<std::string> ulins(lins.size());
+    for (size_t i = 0; i < lins.size(); ++i) ulins[i] = upper(lins[i]);
     while (rd.next(l)) {
         if (!header) {
             if (l.rfind("BCF", 0) == 0) die(vcf + " looks like BCF; convert it with: bcftools view -Oz -o x.vcf.gz " + vcf);
@@ -672,10 +720,12 @@ int snpdb_vcf_main(int argc, char** argv) {
             const Ival& v = IV[i];
             if (pos < v.s || pos > v.e) continue;
             int64_t tpos = v.off + (v.minus ? v.e - pos : pos - v.s);
-            hits.push_back({{v.key, v.rank}, {v.tx, tpos}});
+            hits.push_back(VHit{v.key, v.rank, v.tx, tpos, v.minus});
         }
         if (hits.empty()) continue;
-        std::sort(hits.begin(), hits.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        std::sort(hits.begin(), hits.end(), [](const VHit& a, const VHit& b) {
+            return a.key != b.key ? a.key < b.key : a.rank < b.rank;
+        });
         // FORMAT: AD and DP (cyvcf2 rec.format() is None when the record lacks the field)
         if (f.size() < 9) continue;
         int iad = -1, idp = -1;
@@ -697,10 +747,11 @@ int snpdb_vcf_main(int argc, char** argv) {
             } else adv[s].push_back(I32_MISSING);
             nmax = std::max(nmax, adv[s].size());
         }
-        std::vector<std::string> afs(lins.size());
         std::vector<double> afv(lins.size());
+        bool any_fallback = false;
         for (size_t li = 0; li < lins.size(); ++li) {
             double af = 0.5;
+            bool called = false;
             if (!idx[li].empty()) {
                 long long n_ok = 0, sa = 0, sr = 0;
                 for (int s : idx[li]) if (dp[s] >= min_dp && dp[s] <= max_dp) ++n_ok;
@@ -713,25 +764,43 @@ int snpdb_vcf_main(int argc, char** argv) {
                         sa += v.size() > 1 ? v[1] : I32_VEND;
                     }
                     long long tot = sa + sr;
-                    af = tot > 0 ? (double)sa / (double)tot : 0.5;
+                    if (tot > 0) { af = (double)sa / (double)tot; called = true; }
                 }
             }
+            if (!called) any_fallback = true;
             afv[li] = af;
         }
+        if ((no_half_fallback || snp_clean) && any_fallback) continue;
         if (min_af_diff > 0 && !afv.empty()) {
             double mx = *std::max_element(afv.begin(), afv.end()), mn = *std::min_element(afv.begin(), afv.end());
             if (mx - mn < min_af_diff) continue;
         }
         ++n_cds;
-        std::string val;
-        val += ref.size() == 1 ? (char)toupper((unsigned char)ref[0]) : '.';
-        val += '\t';
-        val += alt.size() == 1 ? (char)toupper((unsigned char)alt[0]) : '.';
-        val += '\t';
-        for (size_t li = 0; li < lins.size(); ++li) { if (li) val += ','; val += py_repr(afv[li]); }
+        char rf_p = ref.size() == 1 ? (char)toupper((unsigned char)ref[0]) : '.';
+        char al_p = alt.size() == 1 ? (char)toupper((unsigned char)alt[0]) : '.';
+        char rf_m = strand_flip ? comp_nt(rf_p) : rf_p;
+        char al_m = strand_flip ? comp_nt(al_p) : al_p;
+        std::string af_str;
+        for (size_t li = 0; li < lins.size(); ++li) { if (li) af_str += ','; af_str += py_repr(afv[li]); }
+        std::string val_p; val_p += rf_p; val_p += '\t'; val_p += al_p; val_p += '\t'; val_p += af_str;
+        std::string val_m; val_m += rf_m; val_m += '\t'; val_m += al_m; val_m += '\t'; val_m += af_str;
         for (auto& h : hits) {
-            if (h.second.second < 0 || h.second.second > (int64_t)UINT32_MAX) continue;
-            db.put(db.tid_of(txnames[h.second.first]), (uint32_t)h.second.second, std::string(val));
+            if (h.tpos < 0 || h.tpos > (int64_t)UINT32_MAX) continue;
+            const std::string& tname = txnames[h.tx];
+            if (snp_clean) {
+                auto ait = tx_anc.find(tname);
+                if (ait == tx_anc.end()) ait = tx_anc.find(std::string(before_dot(tname)));
+                if (ait != tx_anc.end()) {
+                    int own = -1;
+                    for (size_t li = 0; li < ulins.size(); ++li) if (ulins[li] == ait->second) { own = (int)li; break; }
+                    if (own >= 0) {
+                        double af_oth = 0.0;
+                        for (size_t li = 0; li < afv.size(); ++li) if ((int)li != own) af_oth = std::max(af_oth, afv[li]);
+                        if (af_oth - afv[own] < min_af_diff) continue;
+                    }
+                }
+            }
+            db.put(db.tid_of(tname), (uint32_t)h.tpos, h.minus ? std::string(val_m) : std::string(val_p));
             ++n_entries;
         }
     }

@@ -33,19 +33,32 @@ static const char* BT2_DEFAULT =
 
 static void run_usage() {
     std::fprintf(stderr,
-        "usage: lq quant (= lqcore run) -a ANCESTRY (--r1 R1 --r2 R2 [--aligner bowtie2|lqmap|sa] | --sam-in SAM|-) [-t THETA] [--fasta FA]\n"
+        "usage: lq quant (= lqcore run) -a ANCESTRY (--r1 R1 --r2 R2 [--aligner bowtie2|lqmapper|lqmap|lqmapall|sa] | --sam-in SAM|-) [-t THETA] [--fasta FA]\n"
         "        [-o EM_OUT | --part-out PART] [--chunk i/N] [--block-pairs N] [--threads N] [--workers N] [--tmpdir DIR]\n"
         "        bowtie2 (default): -x BT2_INDEX [--bt2-threads N] [-k 200] [--bt2-opts \"...\"] [--bt2-log FILE] [--bowtie2 PATH]\n"
-        "        lqmap (built in):  --fasta FA [--map-cache FILE] [--map-k 21] [--map-stride 8] [--map-max-extra 3]\n"
+        "        lqmapper / lqmap (built in, strict ungapped) | lqmapall (built in, permissive overhang/indel/UTR-boundary):\n"
+        "                           --fasta FA [--map-cache FILE] [--map-k 21] [--map-stride 8] [--map-max-extra 3]\n"
         "                           [--map-max-occ 4000] [--map-max-cand 1000] [--map-max-frag 1000] [--map-mm-frac 0.1] [--map-no-rescue]\n"
         "        sa (salmon):       --fasta FA --salmon-index DIR [--salmon PATH] [--salmon-opts \"...\"]\n"
-        "        EM acceleration:   [--em-accel none|squarem] [--no-pin]\n"
+        "        EM acceleration:   [--em-accel squarem|none] (1.1.1 default squarem, --max-iter 20000; none = the EM of 1.0.0) [--no-pin]\n"
         "        lineage: [--target-ids FILE] [--markers NAME:FASTA ...] [--kmer-len 31] [--marker-cache FILE]\n"
         "                 [--kmer-alpha 1] [--min-hits 3] [--specific-thresh 0.9] [--snp-db EXPORTED_TSV]\n"
         "                 [--error-rate 0.01] [--no-chimeric] [--snp-pick best|most|first]\n"
         "                 [--poe-min-weight 0.05] [--poe-eps 1e-6]\n"
+        "        1.1.2:   [--snp-clean] [--snp-clean-diff 0.2] drop directional ILS/contradictory population SNPs\n"
+        "                 against -a ancestry (AF_other - AF_own < diff, and 0.5-fallback rows)\n"
+        "                 [--no-snp-tie-guard] disable 1.1.2 cross-lineage min_nm tie immunity (default ON)\n"
         "        EM: same options as `lqcore em` (--nm-weight, --eff-len, --p-weight-*, --theta-prior-*, ...)\n"
         "        1.1.0: [--eff-len fld] [--gc-bias] [--gc-hist] [--eff-out FILE] [--marker-clean (with --fasta and -a)]\n"
+        "        1.1.1: [--lineage-rescue] fragments whose Specific lineage is absent from their best candidates go to the\n"
+        "               candidates of that lineage, or to <cluster>|unassembled_<LINEAGE> (needs --markers or --snp-db)\n"
+        "        1.1.1 \"1b\": [--calibrate-lineage off|auto|force (off)] [--calib-min-bucket N (200)] calibrates the lineage\n"
+        "               factor from a confusion matrix of THIS run's own uniquely-aligned fragments (needs --aligner lqmap\n"
+        "               or --sam-in FILE, not -; dies if too few such fragments unless force); lq em does not support it\n"
+        "        1.1.1 \"1c\": [--unassembled-copies] injects each cluster's missing-lineage copies as extra, unpenalized\n"
+        "               candidates at scan time (ANY aligner -- unlike \"1b\" above, this needs no second pass), weighted by\n"
+        "               the fragment's own continuous marker posterior (no threshold, no --p-floor cliff); mutually exclusive\n"
+        "               with --lineage-rescue (two mechanisms for the same idea, meant to be compared, not combined)\n"
         "        outputs: -o S.lqres (binary: EM + effective lengths + per-reference counts; lq export)\n"
         "                 or -o EM_Final_Expression.tsv [--idxstats-out FILE] [--eff-out FILE] (text, as 1.0.0)\n"
         "                 [--write-pvals FILE] [--debug-kmer FILE] [--debug-snp FILE] [--debug-frag FILE]\n"
@@ -107,16 +120,30 @@ int run_main(int argc, char** argv) {
     if (a.ancestry.empty()) { run_usage(); die("-a/--ancestry is required"); }
     const bool from_sam = !a.sam.empty();
     const std::string aln = from_sam ? "sam" : a.aligner;
+    const bool builtin_map = is_builtin_lqmap(aln);
     if (!from_sam && (a.r1.empty() || a.r2.empty())) { run_usage(); die("give --r1 --r2 (or --sam-in)"); }
     if (aln == "bowtie2" && a.index.empty()) { run_usage(); die("--aligner bowtie2 needs -x BT2_INDEX"); }
     if (aln == "sa" && a.salmon_index.empty()) die("--aligner sa needs --salmon-index DIR (salmon index -k 31 --keepDuplicates)");
-    if ((aln == "lqmap" || aln == "sa") && a.fasta.empty()) die("--aligner " + aln + " needs --fasta");
+    if ((builtin_map || aln == "sa") && a.fasta.empty()) die("--aligner " + aln + " needs --fasta");
+    // 1.1.1 "1b": calibration needs to scan the input a second time (pass 1: build the confusion matrix from
+    // uniquely-aligned fragments; pass 2: the normal scan, now looked up in it). That is only cheap/safe to
+    // redo in-process: lqmap re-aligns the same FASTQs a second time, --sam-in re-reads the same file. An
+    // external aligner (bowtie2/salmon) would have to be re-invoked as a second subprocess through a second
+    // set of FIFOs -- not implemented yet, so die early rather than silently skip calibration or re-run the
+    // aligner in some ad hoc way.
+    if (a.calibrate_lineage != "off" && (aln == "bowtie2" || aln == "sa"))
+        die("--calibrate-lineage needs a second scan of the input; only --aligner lqmap and --sam-in (a real "
+            "file, not -) support that today. Align with bowtie2/salmon into a SAM file first, then rerun "
+            "with --sam-in FILE, or drop --calibrate-lineage.");
+    if (a.calibrate_lineage != "off" && aln == "sam" && a.sam == "-")
+        die("--calibrate-lineage needs to read --sam-in twice; it cannot be stdin (-). Write the SAM to a file "
+            "and pass --sam-in FILE, or drop --calibrate-lineage.");
     signal(SIGPIPE, SIG_IGN);
     const int threads = a.threads;
     // threads: bowtie2 / salmon get what the scan does not use; lqmap aligns inside the scan workers
     int workers, ext_threads = 0;
     if (aln == "sam") workers = a.workers > 0 ? a.workers : threads;
-    else if (aln == "lqmap") workers = a.workers > 0 ? a.workers : std::max(1, threads - 2);
+    else if (builtin_map) workers = a.workers > 0 ? a.workers : std::max(1, threads - 2);
     else if (aln == "sa") workers = a.workers > 0 ? a.workers : std::max(2, threads / 4);
     else workers = a.workers > 0 ? a.workers : std::max(2, threads / 8);
     if (aln == "bowtie2") ext_threads = a.bt2_threads > 0 ? a.bt2_threads : std::max(1, threads - workers);
@@ -128,7 +155,7 @@ int run_main(int argc, char** argv) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
         int ncpu = sched_getaffinity(0, sizeof cs, &cs) == 0 ? CPU_COUNT(&cs) : -1;
-        int want = workers + ext_threads + (aln == "lqmap" ? 2 : 0);
+        int want = workers + ext_threads + (builtin_map ? 2 : 0);
         logm("[INFO] CPUs available to this process: " + std::to_string(ncpu) + " (threads requested: " + std::to_string(want) + ")");
         if (ncpu > 0 && ncpu < want)
             logm("[WARN] fewer CPUs than threads: the aligner and the scan will share " + std::to_string(ncpu) +
@@ -139,12 +166,13 @@ int run_main(int argc, char** argv) {
     std::string tmpdir = !a.tmpdir.empty() ? a.tmpdir : (getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     std::string what = aln == "sam" ? "input SAM " + a.sam
                        : aln == "bowtie2" ? "bowtie2 -k " + std::to_string(a.max_aln)
-                       : aln == "lqmap" ? sfmt("lqmap (k=%d, stride %d, best + %d mismatches)", a.map_k, a.map_stride, a.map_max_extra)
-                                        : "salmon selective alignment -> ungapped verification";
+                       : builtin_map ? sfmt("%s (k=%d, stride %d, best + %d mismatches%s)", aln.c_str(), a.map_k, a.map_stride, a.map_max_extra,
+                                            is_lqmap_all(aln) ? ", permissive" : ", strict")
+                                     : "salmon selective alignment -> ungapped verification";
     logm("[INFO] lqcore run | " + what + " | chunk " + std::to_string(a.chunk_i) + "/" + std::to_string(a.chunk_n) +
          (a.chunk_n > 1 ? " (blocks of " + commas(a.block_pairs) + (from_sam ? " fragments)" : " read pairs)") : "") +
          " | threads: " + (ext_threads ? aln + " " + std::to_string(ext_threads) + " + " : "") +
-         (aln == "lqmap" ? "align+scan " : "scan ") + std::to_string(workers) + " | EM " + std::to_string(threads) +
+         (builtin_map ? "align+scan " : "scan ") + std::to_string(workers) + " | EM " + std::to_string(threads) +
          (a.em_accel != "none" ? " (" + a.em_accel + ")" : ""));
 
     Model M;
@@ -177,7 +205,7 @@ int run_main(int argc, char** argv) {
         return f;
     };
     if (aln == "sam") rd.reset(new LineReader(a.sam));
-    else if (aln == "lqmap") {
+    else if (builtin_map) {
         for (auto& f : {a.r1, a.r2}) if (!file_exists(f)) die("FASTQ not found: " + f);
         load_map_index(X, a, a.map_k, threads);
         refs = X.names;
@@ -243,7 +271,7 @@ int run_main(int argc, char** argv) {
         if (!sa_fifo.empty()) unlink(sa_fifo.c_str());
         return st;
     };
-    if (aln != "lqmap") {
+    if (!builtin_map) {
         std::vector<std::string> hr;
         std::vector<long long> hl;
         read_sam_header(*rd, hr, hl, first);
@@ -267,6 +295,93 @@ int run_main(int argc, char** argv) {
     LE.init(a, M);
     const bool lin = LE.kmer_on || LE.snp_on;
     if (lin) M.set_lineages(LE.em_lins);
+    if (a.unassembled_copies) {   // 1.1.1 "1c": must run before Evidence::init (it changes M.T)
+        if (!lin) logm("[WARN] --unassembled-copies: no lineage evidence configured (--markers/--ancestor/--vcf/"
+                       "--msa-snp and -a) -- nothing to inject, ignoring the flag");
+        else M.create_unassembled_targets();
+    }
+
+    // ---------------------------------------------------------------- 1.1.1 "1b": calibration pass 1
+    // Builds a confusion matrix P(marker's call | true lineage), binned by hit count, from fragments that
+    // align to exactly one candidate (so their true lineage is that candidate's own ancestry -- no EM
+    // involved, no circularity). Discards everything else this pass would normally produce (the Evidence
+    // below is never looked at): only the merged, finalised ConfMat `cm` survives into pass 2, where it
+    // replaces the raw per-target P(lineage|r) that "1a" would otherwise use (see scan.cpp factor_of).
+    ConfMat cm;
+    bool do_calib = false;
+    if (a.calibrate_lineage != "off" && !lin)
+        logm("[WARN] --calibrate-lineage " + a.calibrate_lineage + ": no lineage evidence configured "
+             "(--markers/--ancestor/--vcf/--msa-snp) -- nothing to calibrate, ignoring the flag");
+    if (a.calibrate_lineage != "off" && lin) {
+        const double t1 = wall();
+        std::vector<CalibAcc> accs1((size_t)workers);
+        for (auto& c : accs1) c.L = LE.em_lins.size();
+        Evidence ev1;
+        ev1.init(M.T, M.refs.size());
+        ScanCfg cfg1;
+        cfg1.M = &M;
+        cfg1.O = &a;
+        cfg1.LE = &LE;
+        cfg1.workers = workers;
+        cfg1.calib_accs = accs1.data();
+        if (from_sam && a.chunk_n > 1) { cfg1.chunk_i = a.chunk_i; cfg1.chunk_n = a.chunk_n; cfg1.block = a.block_pairs; }
+        if (builtin_map) {
+            MapOpts mo1 = map_opts_from(a);
+            MapStats mst1;
+            std::vector<std::unique_ptr<Mapper>> mps1;
+            for (int i = 0; i < workers; ++i) mps1.emplace_back(new Mapper(X, mo1, mst1));
+            scan_batches([&](const ScanEmit& emit) { produce_pairs(a.r1, a.r2, a.chunk_i, a.chunk_n, a.block_pairs, 4096, emit); },
+                         [&](ScanBatch& b, int w) { map_batch_direct(*mps1[w], b); }, cfg1, ev1);
+        } else {   // aln == "sam" (bowtie2/sa already died above, and sam == "-" already died above)
+            LineReader rd1(a.sam);
+            std::vector<std::string> refs1;
+            std::vector<long long> lens1;
+            std::string first1;
+            read_sam_header(rd1, refs1, lens1, first1);
+            scan_sam(rd1, first1, cfg1, ev1);
+        }
+        CalibAcc merged;
+        merged.L = LE.em_lins.size();
+        for (auto& c : accs1) merged.merge(c);
+        long long total = 0;
+        cm = merged.finalize(a.calib_min_bucket, total);
+        if (total == 0) {
+            die("--calibrate-lineage " + a.calibrate_lineage + ": 0 uniquely-aligned fragments with a known "
+                "true lineage -- there is nothing to calibrate from (check --ancestry / --markers / --vcf / "
+                "--msa-snp), calibration is not merely thin here, it is impossible.");
+        } else if (total < a.calib_min_bucket) {
+            if (a.calibrate_lineage == "force") {
+                logm("[WARN] --calibrate-lineage force: only " + commas(total) + " uniquely-aligned fragments "
+                     "(< --calib-min-bucket " + commas(a.calib_min_bucket) + "): calibrating anyway on a "
+                     "single, thin bucket, as requested.");
+                do_calib = true;
+            } else {
+                die("--calibrate-lineage " + a.calibrate_lineage + ": only " + commas(total) + " uniquely-"
+                    "aligned fragments (< --calib-min-bucket " + commas(a.calib_min_bucket) + "): too few for "
+                    "a reliable confusion matrix. Rerun with --calibrate-lineage force to calibrate anyway, "
+                    "or drop --calibrate-lineage to use the uncalibrated factor.");
+            }
+        } else {
+            do_calib = true;
+        }
+        if (do_calib) {
+            logm(sfmt("[INFO] --calibrate-lineage %s: %s uniquely-aligned fragments -> %zu hit-count bucket(s) (%.1fs)",
+                      a.calibrate_lineage.c_str(), commas(total).c_str(), cm.edges.size(), wall() - t1));
+            // Internal diagnostic only (tests/calibrate_lineage_selftest.sh), not in --help/CHANGELOG as a
+            // user-facing flag, same spirit as LQ_DEBUG_1A: dumps the finalised matrix itself so a test can
+            // check the calibration math directly, bypassing the EM's amplification of small factor
+            // differences into degenerate solutions (the pitfall 1a's own self-test hit twice this session).
+            if (getenv("LQ_DEBUG_CALIB")) {
+                for (size_t b = 0; b < cm.edges.size(); ++b) {
+                    for (size_t t = 0; t < cm.L; ++t)
+                        for (size_t c = 0; c < cm.L; ++c)
+                            fprintf(stderr, "[calib-debug] bucket=%zu edge=%lld n=%lld true=%zu(%s) call=%zu(%s) P=%.6f\n",
+                                    b, cm.edges[b], cm.n[b], t, LE.em_lins[t].c_str(), c, LE.em_lins[c].c_str(),
+                                    cm.C[b][t * cm.L + c]);
+                }
+            }
+        }
+    }
 
     // ---------------------------------------------------------------- optional per-fragment tables
     auto open_out = [&](const std::string& p, const std::string& header) -> FILE* {
@@ -303,6 +418,7 @@ int run_main(int argc, char** argv) {
     cfg.dbg_snp = fsn;
     cfg.pvals_out = fpv;
     cfg.dbg_frag = ffr;
+    cfg.calib = do_calib ? &cm : nullptr;   // 1.1.1 "1b": pass 2 uses the matrix pass 1 built, if any
     RefGC gcmap;
     if (a.gc_bias || a.gc_hist) {   // 1.1.0: fragment GC histogram for the GC-bias model
         if (a.fasta.empty()) die("--gc-bias / --gc-hist need --fasta (transcript sequences)");
@@ -314,13 +430,13 @@ int run_main(int argc, char** argv) {
     MapStats mst;
     SaStats sst;
     std::vector<std::unique_ptr<Mapper>> mps;
-    if (aln == "lqmap" || aln == "sa") for (int i = 0; i < workers; ++i) mps.emplace_back(new Mapper(X, mo, mst));
+    if (builtin_map || aln == "sa") for (int i = 0; i < workers; ++i) mps.emplace_back(new Mapper(X, mo, mst));
     long long npairs = -1;
-    if (aln == "lqmap") {
+    if (builtin_map) {
         scan_batches([&](const ScanEmit& emit) {
                          npairs = produce_pairs(a.r1, a.r2, a.chunk_i, a.chunk_n, a.block_pairs, 4096, emit);
                      },
-                     [&](ScanBatch& b, int w) { map_batch(*mps[w], b); }, cfg, ev);
+                     [&](ScanBatch& b, int w) { map_batch_direct(*mps[w], b); }, cfg, ev);
     } else if (aln == "sa") {
         scan_sam(*rd, first, cfg, ev, [&](ScanBatch& b, int w) { sa_batch(*mps[w], name2t, b, sst); });
     } else {
@@ -338,8 +454,8 @@ int run_main(int argc, char** argv) {
             logm("[INFO] chunk " + std::to_string(a.chunk_i) + "/" + std::to_string(a.chunk_n) + ": " + commas(kept1.load()) + " read pairs");
         }
     }
-    if (aln == "lqmap") {
-        log_map_stats(mst, "lqmap");
+    if (builtin_map) {
+        log_map_stats(mst, aln.c_str());
         if (a.chunk_n > 1) logm("[INFO] chunk " + std::to_string(a.chunk_i) + "/" + std::to_string(a.chunk_n) + ": " + commas(npairs) + " read pairs");
     }
     if (aln == "sa") {
@@ -358,6 +474,7 @@ int run_main(int argc, char** argv) {
         return 0;
     }
     if (!a.idxstats_out.empty()) write_idxstats(a.idxstats_out, M, ev);
+    apply_lineage_rescue(M, ev, a);
     solve_em(M, ev, a, T0);
     return 0;
 }

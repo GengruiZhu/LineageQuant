@@ -206,7 +206,17 @@ void MarkerIndex::clean(const std::string& fasta, const std::unordered_map<std::
         uint8_t m = mask[i];
         for (size_t l = 0; l < L; ++l) if (m & (1u << l)) ++before[l];
         if (allowed[i]) {
-            uint8_t nm = m & allowed[i];
+            // 1.1.1 fix: drop a marker of lineage l if the k-mer occurs in a reference copy of ANY OTHER lineage.
+            // The old rule kept it whenever l itself was among the lineages containing the k-mer, so a k-mer present
+            // in both an R and an S copy stayed in the R set -- and an S read containing it produced an R hit.
+            // Markers absent from the whole reference (allowed == 0) are kept: only a copy missing from the assembly
+            // can match them, which is exactly what --lineage-rescue looks for.
+            uint8_t nm = 0;
+            for (size_t l = 0; l < L; ++l) {
+                if (!(m & (1u << l))) continue;
+                if (allowed[i] & (uint8_t)~(1u << l)) continue;
+                nm |= (uint8_t)(1u << l);
+            }
             for (size_t l = 0; l < L; ++l) if ((m & (1u << l)) && !(nm & (1u << l))) ++removed[l];
             m = nm;
         }
@@ -357,6 +367,88 @@ void SnpIndex::load(const std::string& path) {
     }
 }
 
+void SnpIndex::clean(const std::unordered_map<std::string, std::string>& anc, double min_diff, bool drop_half) {
+    if (msa || lineages.size() < 2 || anc.empty()) return;
+    const size_t L = lineages.size();
+    std::vector<std::string> ulins(L);
+    for (size_t i = 0; i < L; ++i) ulins[i] = upper(lineages[i]);
+
+    std::vector<std::string> new_tids;
+    std::vector<uint64_t> new_beg;
+    std::vector<int32_t> new_pos;
+    std::vector<uint8_t> new_ref, new_alt;
+    std::vector<double> new_af;
+    new_tids.reserve(tids.size());
+    new_beg.reserve(beg.size());
+    new_pos.reserve(pos.size());
+    new_ref.reserve(ref.size());
+    new_alt.reserve(alt.size());
+    new_af.reserve(af.size());
+
+    uint64_t total_in = pos.size(), kept = 0, dropped_half = 0, dropped_dir = 0, unlabelled = 0;
+    for (size_t i = 0; i < tids.size(); ++i) {
+        const std::string& tid = tids[i];
+        auto it = anc.find(tid);
+        if (it == anc.end()) it = anc.find(std::string(rsplit_dot(tid)));
+        if (it == anc.end()) {
+            size_t d = tid.find('.');
+            if (d != std::string::npos) it = anc.find(tid.substr(0, d));
+        }
+        int own = -1;
+        if (it != anc.end()) {
+            std::string ul = upper(it->second);
+            for (size_t li = 0; li < L; ++li) if (ulins[li] == ul) { own = (int)li; break; }
+        }
+        const uint64_t b0 = beg[i], b1 = beg[i + 1];
+        const uint64_t out0 = new_pos.size();
+        for (uint64_t j = b0; j < b1; ++j) {
+            const double* a = &af[j * L];
+            bool has_half = false;
+            if (drop_half) {
+                for (size_t li = 0; li < L; ++li) if (a[li] == 0.5) { has_half = true; break; }
+            }
+            if (has_half) { ++dropped_half; continue; }
+            if (own >= 0) {
+                double af_own = a[own], af_oth = 0.0;
+                for (size_t li = 0; li < L; ++li) if ((int)li != own) af_oth = std::max(af_oth, a[li]);
+                if (af_oth - af_own < min_diff) { ++dropped_dir; continue; }
+            } else {
+                ++unlabelled;
+                double mx = a[0], mn = a[0];
+                for (size_t li = 1; li < L; ++li) { mx = std::max(mx, a[li]); mn = std::min(mn, a[li]); }
+                if (mx - mn < min_diff) { ++dropped_dir; continue; }
+            }
+            new_pos.push_back(pos[j]);
+            new_ref.push_back(ref[j]);
+            new_alt.push_back(alt[j]);
+            for (size_t li = 0; li < L; ++li) new_af.push_back(a[li]);
+            ++kept;
+        }
+        if (new_pos.size() > out0) {
+            new_tids.push_back(tid);
+            new_beg.push_back(out0);
+        }
+    }
+    new_beg.push_back(new_pos.size());
+    tids.swap(new_tids);
+    beg.swap(new_beg);
+    pos.swap(new_pos);
+    ref.swap(new_ref);
+    alt.swap(new_alt);
+    af.swap(new_af);
+    resolve.clear();
+    for (uint32_t i = 0; i < tids.size(); ++i) resolve[tids[i]] = i;
+    for (uint32_t i = 0; i < tids.size(); ++i) {
+        std::string base(rsplit_dot(tids[i]));
+        if (base != tids[i]) resolve.emplace(base, i);
+    }
+    logm("[INFO] SNP cleaning (--snp-clean, min_diff=" + pyfloat(min_diff) + "): kept " + commas((long long)kept) +
+         " / " + commas((long long)total_in) + " SNPs on " + commas((long long)tids.size()) +
+         " transcripts (dropped contradictory/weak=" + commas((long long)dropped_dir) +
+         ", half_fallback=" + commas((long long)dropped_half) +
+         (unlabelled ? ", unlabelled=" + commas((long long)unlabelled) : "") + ")");
+}
+
 int SnpIndex::lookup(const std::string& r) const {
     auto it = resolve.find(r);
     if (it != resolve.end()) return (int)it->second;
@@ -450,6 +542,10 @@ void LineageEngine::init(const Opts& o, const Model& M) {
     if (!o.snp_db.empty()) {
         double t0 = wall();
         snp_.load(o.snp_db);
+        if (o.snp_clean) {
+            if (M.anc.empty()) die("--snp-clean requires -a / --ancestry");
+            snp_.clean(M.anc, o.snp_clean_diff, true);
+        }
         snp_on = true;
         for (auto& s : snp_.lineages) snp_lins.push_back(upper(s));
         snp_tid_.assign(R, -1);
@@ -459,6 +555,22 @@ void LineageEngine::init(const Opts& o, const Model& M) {
              " SNPs on " + commas((long long)snp_.tids.size()) + " transcripts; " + commas((long long)nt) +
              " reference transcripts resolved" + sfmt(" (%.0fs) | error rate %s | pick %s", wall() - t0,
              pyfloat(o.error_rate).c_str(), o.snp_pick.c_str()));
+        if (o.snp_tie_guard && !M.anc.empty() && snp_lins.size() >= 2) {
+            ref_snp_lin_.assign(R, -1);
+            size_t n_lin_mapped = 0;
+            for (size_t r = 0; r < R; ++r) {
+                auto it = M.anc.find(M.refs[r]);
+                if (it == M.anc.end()) it = M.anc.find(ref_gene_rdot_[r]);
+                if (it == M.anc.end()) it = M.anc.find(ref_gene_dot1_[r]);
+                if (it != M.anc.end()) {
+                    std::string ul = upper(it->second);
+                    for (size_t li = 0; li < snp_lins.size(); ++li) {
+                        if (snp_lins[li] == ul) { ref_snp_lin_[r] = (int8_t)li; ++n_lin_mapped; break; }
+                    }
+                }
+            }
+            logm("[INFO] SNP cross-lineage tie guard: " + commas((long long)n_lin_mapped) + " / " + commas((long long)R) + " refs mapped");
+        }
     }
     // ---- lineage axis of the P table / EM
     if (kmer_on && snp_on) {
@@ -609,7 +721,8 @@ static double entropy_np(const double* v, size_t n) {
 static const char* KST[4] = {"Specific", "Conflict_Weighted", "Weak_Evidence", "Ambiguous_None"};
 
 bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinScratch& s, LineageStats& st, double* pv,
-                         std::string* dbg_kmer, std::string* dbg_snp, std::string* prow) const {
+                         std::string* dbg_kmer, std::string* dbg_snp, std::string* prow, int* spec,
+                         long long* out_hits) const {
     if (!kmer_on && !snp_on) return false;
     s.rr.clear();
     for (uint32_t i = 0; i < n; ++i) {
@@ -648,6 +761,8 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
     double ps[8];
     int sst = -1, sbest = -1;
     bool has_s = false;
+    long long s_hits = 0;   // 1.1.1 "1b": SNP count of the selected candidate (best_n below; best_n itself is
+                            // scoped to the "if (!cands.empty())" block, this copy survives to the end of eval())
     uint32_t s_rid = NOCL;
     if (snp_on) {
         struct Cand { uint32_t rid; int nm; std::vector<uint32_t> idx; };
@@ -689,23 +804,38 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
             }
             int min_nm = NM_INF;
             for (auto& c : cands) min_nm = std::min(min_nm, c.nm);
-            for (auto& c : cands) {
-                if (o_.snp_pick == "best" && c.nm != min_nm) continue;
-                if (o_.snp_pick == "first" && s_rid != NOCL) break;
-                snp_eval(recs, c.idx, s, tp, tst, tbest, tn);
-                ++st.snp_rows;
-                bool take = false;
-                if (s_rid == NOCL) take = true;
-                else if (o_.snp_pick == "best") take = tn > best_n;
-                else if (o_.snp_pick == "most") take = tn > best_n || (tn == best_n && c.nm < best_nm);
-                if (take) {
-                    s_rid = c.rid; best_n = tn; best_nm = c.nm;
-                    sst = tst; sbest = tbest;
-                    for (size_t l = 0; l < L; ++l) ps[l] = tp[l];
+            uint32_t best_lin_mask = 0;
+            if (o_.snp_tie_guard && !ref_snp_lin_.empty()) {
+                for (auto& c : cands) {
+                    if (c.nm != min_nm) continue;
+                    int8_t li = ref_snp_lin_[c.rid];
+                    if (li >= 0) best_lin_mask |= (1u << li);
+                }
+            }
+            const bool cross_lin_tie = (best_lin_mask & (best_lin_mask - 1u)) != 0;
+            if (cross_lin_tie) {
+                for (size_t l = 0; l < L; ++l) ps[l] = 1.0 / (double)L;
+                sst = 2; sbest = -1; best_n = 0;
+            } else {
+                for (auto& c : cands) {
+                    if (o_.snp_pick == "best" && c.nm != min_nm) continue;
+                    if (o_.snp_pick == "first" && s_rid != NOCL) break;
+                    snp_eval(recs, c.idx, s, tp, tst, tbest, tn);
+                    ++st.snp_rows;
+                    bool take = false;
+                    if (s_rid == NOCL) take = true;
+                    else if (o_.snp_pick == "best") take = tn > best_n;
+                    else if (o_.snp_pick == "most") take = tn > best_n || (tn == best_n && c.nm < best_nm);
+                    if (take) {
+                        s_rid = c.rid; best_n = tn; best_nm = c.nm;
+                        sst = tst; sbest = tbest;
+                        for (size_t l = 0; l < L; ++l) ps[l] = tp[l];
+                    }
                 }
             }
             for (size_t l = 0; l < L; ++l) ps[l] = py_round4(ps[l]);
             has_s = true;
+            s_hits = best_n;
             st.snp_st[sst]++;
         }
     }
@@ -770,6 +900,11 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
     }
     // ---- EM factors (em_global: status weight, p_alpha, p_floor)
     const int wc = status_class_w(status, o_);
+    if (spec) {   // 1.1.1 (--lineage-rescue)
+        size_t bi = 0;
+        for (size_t i = 1; i < NL; ++i) if (row[i] > row[bi]) bi = i;
+        *spec = wc == 0 ? (int)bi : -1;
+    }
     const double w = wc == 0 ? o_.pw_spec : (wc == 1 ? o_.pw_conf : o_.pw_none);
     if (w == 0.0) return false;
     for (size_t i = 0; i < NL; ++i) {
@@ -780,6 +915,10 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
         pv[i] = x;
     }
     ++st.pv_used;
+    // 1.1.1 "1b": the hit count behind this call -- k-mer hits if k-mer contributed (fused or kmer-only),
+    // else the SNP count of the selected candidate. argmax(pv) == argmax(row) always here (p_alpha/p_floor/pow
+    // are monotonic and w > 0), so callers may use pv's own argmax as the "observed call" without re-deriving row.
+    if (out_hits) *out_hits = has_k ? kh : (has_s ? s_hits : 0);
     return true;
 }
 

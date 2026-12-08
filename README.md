@@ -2,7 +2,7 @@
 
 **Haplotype-resolved expression quantification for polyploid genomes**
 
-[![Version 1.1.0](https://img.shields.io/badge/version-1.1.0-orange)](CHANGELOG.md)
+[![Version 1.1.2](https://img.shields.io/badge/version-1.1.2-orange)](CHANGELOG.md)
 [![License: Non-Commercial Research](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B17-one%20executable-blue)](docs/ENGINE.md)
 
@@ -17,14 +17,17 @@ quantification and lineage-specific k-mer marker construction into a single
 **auto-routing** program: you declare the ploidy type and supply whatever inputs
 you have, and the pipeline runs the matching steps.
 
-> **1.1.0 is one C++ executable** (`lq`, long name `lineagequant`; no Python, no pip). With the default
-> options it gives the results of 1.0.0 — every step is compared byte for byte with the
-> 1.0.0 Python steps by `tests/run_all.sh` — at a fraction of the time and memory
-> (POJ2878 root: 6 h → 1 h). The quantification writes binary per-sample results (`.lqres`, `.lqb`);
-> the 1.0.0 text files are written from them after each sample, outside the timed quantification
-> (`--no-text`: binary only). The expression matrix is built afterwards by `lq matrix`.
-> New, opt-in: `--eff-len fld`, `--gc-bias`, `--marker-clean`, `matrix --tpm-length eff`.
-> LineageQuant 1.0.0 (Python) stays available unchanged. See [CHANGELOG.md](CHANGELOG.md).
+> **LineageQuant 1.1.2 is a single C++17 executable** (`lq`, long name `lineagequant`; no Python, no pip).
+> With `LQ_COMPAT_100=1`, every step reproduces LineageQuant 1.0.0 byte for byte (`tests/run_all.sh`).
+> The quantification writes compact binary per-sample results (`.lqres`, `.lqb`); the 1.0.0 text files are
+> exported automatically after each sample outside the timed quantification (`--no-text`: binary only), and
+> the cohort expression matrix is assembled by `lq matrix`.
+> Highlights since 1.1.0: `--eff-len fld`, `--gc-bias`, `--marker-clean`, `matrix --tpm-length eff` (1.1.0);
+> SQUAREM default EM, `--lineage-rescue`, `--unassembled-copies`, `--calibrate-lineage` (1.1.1);
+> dual built-in aligners (`--aligner lqmapper` strict / `lqmapall` permissive), native C++ population SNP
+> caller & database builder (`lq snpdb-pop`, default `--mode cds` + whole-genome `--mode genome`),
+> `snpdb-vcf` minus-strand complementation, directional `--snp-clean`, and cross-lineage tie immunity (1.1.2).
+> See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -69,19 +72,28 @@ you have, and the pipeline runs the matching steps.
 | Used by | both ploidies | allopolyploid only |
 | Replaceable by | long-read counts (01_hybrid) | MSA SNP or population VCF SNP |
 
-### Three lineage-assignment routes (allopolyploid only)
+### Lineage-assignment routes (allopolyploid only)
 
 1. **Ancestor k-mer** (`--ancestor NAME:fa,gff ...`, or pre-built `--markers NAME:fasta`)
    — KMC complex subtraction of ancestral genomes yields lineage-specific marker
-   k-mers; reads are scanned against them.
-2. **Population VCF SNP** (`--vcf` + `--sample-lists NAME:file ...`) — per-lineage
-   allele frequencies from a population VCF; genotype likelihood per read.
+   k-mers; reads are scanned against them (`--marker-clean` removes markers that occur
+   in another lineage's reference copy).
+2. **Population SNP** — per-lineage allele frequencies from progenitor populations,
+   scored via genotype likelihood per read (`--snp-clean` removes directional
+   contradictory/ILS sites against `--ancestry`). Two ways to build the database:
+   - **Native C++ caller (`lq snpdb-pop` / `lq run --pop-samples MANIFEST.tsv`)** —
+     zero external aligner/variant-caller dependencies and zero BAM files; defaults to
+     fast CDS-targeted calling (`--mode cds`) and also supports chunked whole-genome
+     coding + non-coding calling (`--mode genome`).
+   - **External VCF (`lq snpdb-vcf` / `lq run --vcf ... --gff ... --sample-lists ...`)** —
+     projects biallelic SNVs from an existing population VCF onto transcript coordinates.
 3. **MSA SNP** (`--msa-snp`, or `--phased-fasta` for a separate CDS file) — MAFFT
    alignment of the allele copies yields fixed differences; reads are base-matched
    against them.
 
-MSA and VCF are mutually exclusive (both are SNP signals). Either SNP route can
-stack with the ancestor k-mer route, triggering Product-of-Experts (PoE) fusion.
+Population SNP (`--pop-samples` / `--vcf`) and MSA SNP are mutually exclusive (both
+provide SNP signal). Any SNP route can stack with the ancestor k-mer route, triggering
+Product-of-Experts (PoE) fusion.
 
 Lineage markers add information only where the alignment cannot separate the copies (copies missing from
 the reference, collapsed assemblies). On diploids, autopolyploids and allopolyploids with a complete
@@ -99,18 +111,20 @@ A long-read BAM (`--longread`) anchors the Theta prior with physical counts
 ```
 reference preparation (once, shared by all samples; skipped when done)
    ├── bowtie2 / Salmon / lqmap index of the transcriptome
-   ├── [allo] SNP database        snpdb-msa (MAFFT) | snpdb-vcf
+   ├── [allo] SNP database        snpdb-pop (native C++) | snpdb-vcf (VCF) | snpdb-msa (MAFFT)
    ├── [allo] lineage markers     extract-transcripts (gffread) + build-markers (KMC) | --markers
    └── [long reads] Step 00b      lrcount: molecules per allele copy
 
 per sample
    ├── Step 01     theta    per-copy prior (EM start values)            -> Global_Theta_Matrix.lqb
    └── Step 00-03  quant    one pass, no BAM:                            -> <sample>.lqres
-         bowtie2 -k 200 (RSEM settings) streamed in | lqmap (built in) | sa (Salmon)
+         bowtie2 -k 200 (RSEM settings) | lqmapper / lqmap (built in, strict)
+         | lqmapall (built in, permissive) | sa (Salmon)
            → candidates + mismatch counts per fragment
-           → [allo] ancestor k-mer + SNP (MSA / VCF) lineage probabilities → PoE
-           → global EM over all genes: effective length, mismatch-count weighting,
-             identical-sequence pooling (opt-in: --eff-len fld, --gc-bias)
+           → [allo] ancestor k-mer + SNP (population / MSA) lineage probabilities → PoE
+           → global EM over all genes: SQUAREM (default), effective length, mismatch-count
+             weighting, identical-sequence pooling (opt-in: --eff-len fld, --gc-bias,
+             --lineage-rescue / --unassembled-copies, --calibrate-lineage)
 
 afterwards (not part of the run)
    └── matrix       genome-wide RawReads + TPM matrix                   -> LineageQuant_Final_Merged_TPM.tsv
@@ -132,9 +146,12 @@ output as it is produced (nothing is sorted or written). HISAT2 (the pre-1.0
 aligner, available in 1.0.0) returns only a subset of equally good alignments: in
 our benchmarks it reported a single, wrong copy for 0.01–0.6% of fragments, and
 those reads accumulated on lowly expressed copies next to highly expressed
-homoeologues or paralogues — an error no EM can repair. `--aligner lqmap` (the
-built-in aligner, same rules) and `--aligner sa` (Salmon proposes candidates,
-LineageQuant re-verifies them) are faster alternatives.
+homoeologues or paralogues — an error no EM can repair. `--aligner lqmapper` (alias `lqmap`: built-in strict ungapped aligner using the same
+rules and direct in-process candidate streaming), `--aligner lqmapall` (built-in
+permissive aligner sharing the same `lqmap.k21.bin` index, adding 5′/3′ overhang
+soft-clipping, ±3 bp banded indels, and missing-UTR boundary mate rescue for draft or
+CDS-only transcriptomes), and `--aligner sa` (Salmon proposes candidates, LineageQuant
+re-verifies them) are faster alternatives.
 
 **EM (Step 03, global engine).**
 
@@ -171,7 +188,7 @@ conda activate lineagequant
 bash build.sh                            # seconds; GCC >= 7 (or clang >= 6) and zlib
 export PATH=$PWD/bin:$PATH
 
-lq version                     # lq 1.1.0
+lq version                     # lq 1.1.2
 lq run --help
 ```
 
@@ -187,9 +204,9 @@ with kernel ≥ 3.2 and a CPU with SSE4.2/POPCNT, i.e. any x86-64 server CPU sin
 still come from `environment.yml` or your own installation.
 
 ```bash
-tar xzf lq-1.1.0-linux-x86_64-static.tar.gz       # lq, lineagequant, lqcore (hard links of one file), LICENSE, CHANGELOG.md
-export PATH=$PWD/lq-1.1.0-linux-x86_64-static:$PATH
-lq version                                         # lq 1.1.0
+tar xzf lq-1.1.2-linux-x86_64-static.tar.gz       # lq, lineagequant, lqcore (hard links of one file), LICENSE, CHANGELOG.md
+export PATH=$PWD/lq-1.1.2-linux-x86_64-static:$PATH
+lq version                                         # lq 1.1.2
 ```
 
 `lq` is the command; `lineagequant` is the same with the long name. `lqcore` is the same program under the engine
@@ -207,7 +224,7 @@ External tools, by route (`lq run` checks the ones it needs and names any that a
 | samtools | `--longread` (reading the BAM) |
 | minimap2 | making the long-read BAM |
 
-`--aligner lqmap` needs no external tool.
+`--aligner lqmapper` / `lqmap` / `lqmapall` and `lq snpdb-pop` need **no external tools**.
 
 ---
 
@@ -313,8 +330,9 @@ signal, the EM runs without lineage probabilities (equivalent to the auto route)
 | `--orphan` | `OrphanID<TAB>GeneID` (single-copy genes; used by `matrix`) |
 | `--ancestor` | `NAME:fasta,gff` per ancestral lineage (≥2; allopolyploid) |
 | `--markers` | `NAME:fasta` pre-built lineage markers (skips the KMC build) |
-| `--vcf` + `--gff` | population VCF (plain or bgzip, not BCF) and the reference GFF3 (VCF route) |
+| `--vcf` + `--gff` | population VCF (plain or bgzip, not BCF) and the reference GFF3 (VCF SNP route) |
 | `--sample-lists` | `NAME:file` per lineage, sample names one per line (with `--vcf`) |
+| `--pop-samples` | population FASTQ manifest `sample_id<TAB>lineage<TAB>r1[<TAB>r2]` (native `snpdb-pop` route) |
 | `--phased-fasta` / `--msa-snp` | MSA SNP route: separate phased CDS FASTA / use the main `--fasta` |
 | `--longread` | long-read BAM (`minimap2 -a -N 50 -p 0.95` → transcriptome), any sort order |
 | FASTQ (in `--data-dir`) | paired, gzipped; `.R1.fq.gz`, `_R1.fastq.gz`, `_1.fq.gz`, `_R1_001.fastq.gz`, … auto-detected |
@@ -362,61 +380,216 @@ lineage level first.
 
 ## Commands
 
+Every operator lives in the single `lq` (`lineagequant` / `lqcore`) executable. Run `lq <command> -h` for the full option list of any subcommand.
+
 ```
-pipeline
-  lq run                  the whole pipeline (reference preparation + every sample)
+pipeline & quantification
+  lq run                  whole pipeline (reference preparation + Theta + quant for every sample)
   lq quant                one sample (= lqcore run): alignment -> lineage evidence -> EM
-  lq theta | markers | em | map | lrpick | lrcount     the engine steps
-reference preparation (run by `run` when needed; usable on their own)
-  lq normalize-clusters   allele clusters from other tools -> standard format (+ ancestry, orphans)
+  lq theta                per-copy prior from cluster-unique k-mers (Step 01)
+  lq markers              build/cache shared lineage k-mer marker index (supports --marker-clean)
+  lq em                   global EM from SAM/BAM or merged --parts from chunked `lq quant`
+  lq map                  standalone built-in aligner (lqmapper / lqmap / lqmapall) -> SAM on stdout
+  lq lrpick / lq lrcount  long-read molecule deduplication / per-copy molecule counting (Step 00b)
+
+reference preparation (run automatically by `lq run` when needed; also usable standalone)
+  lq normalize-clusters   standardize allele clusters from external tools (+ ancestry, orphans)
   lq extract-transcripts  progenitor genome + GFF -> transcript FASTA (seqid reconciliation, gffread)
-  lq build-markers        lineage-specific k-mer markers (KMC; modes ancestor / ancestor_x_poly / poly)
-  lq snpdb-msa            SNP database from MAFFT alignments of the copies of each cluster
-  lq snpdb-vcf            SNP database from a population VCF
-outside the run
-  lq matrix               expression matrix from the .lqres files (or 1.0.0 text outputs)
-  lq export               .lqres / .lqb -> the text files of 1.0.0
+  lq build-markers        lineage-specific k-mer markers via KMC (ancestor / ancestor_x_poly / poly)
+  lq snpdb-msa            SNP database from MAFFT alignments of the copies in each cluster
+  lq snpdb-vcf            SNP database from an external population VCF + GFF3
+  lq snpdb-pop            native C++ population SNP caller & #LQSNP / VCF 4.2 builder (CDS or genome)
+
+post-processing & utilities
+  lq matrix               cohort expression matrix (RawReads + TPM) from .lqres or 1.0.0 text outputs
+  lq export               convert binary .lqres / .lqb outputs to 1.0.0 text TSV tables
+  lq version              print program name and version
 ```
 
-`<command> -h` prints the options of each. Splitting one sample over several nodes:
-`lq quant ... --chunk i/N --part-out s.part<i>` per node, then
-`lq em ... --parts s.part1 ... -o s.lqres` (equivalence-class counts are additive).
+### Standalone operator reference & examples
+
+#### `lq snpdb-pop` — Native C++ population SNP caller & database builder (zero external tools, no BAMs)
+
+Calls biallelic SNVs directly from progenitor WGS or RNA-seq FASTQs (paired-end or single-end, plain or `.gz`), deterministic across thread counts (`-t 1` == `-t N`). Supports two modes:
+
+- **`--mode cds` (default)**: fast CDS/transcriptome-targeted calling. Uses canonical minimizers + overhang-aware Kadane local alignment (soft-clips exon-intron junctions of WGS reads spanning CDS edges and trims `--edge-trim 3` bp from soft-clipped ends). Accepts either a transcriptome FASTA directly or multiple independent haploid subgenome FASTAs (`--ref R3:R3.fa --ref R4:R4.fa ...`) with `--gff3` (spliced on the fly in one FASTQ pass).
+- **`--mode genome`**: chunked whole-genome calling (`--chunk-mb 64` default, bounded RAM on multi-Gb polyploid genomes) across **both coding and non-coding / intronic / intergenic / regulatory regions**. Emits standard **VCF 4.2** (`--vcf-out`, pooled per-lineage `GT:DP:AD:NC` or per-sample `--per-sample-vcf` `GT:DP:AD`), supports `--bed` target masks, and when `--gff3` + `--out` are also given, projects coding SNPs onto transcript coordinates with minus-strand `REF/ALT` complementation.
+
+```bash
+# 1) Default CDS mode: multi-subgenome single-pass build + directional --snp-clean
+lq snpdb-pop \
+  --ref R3:R3.fa --ref R4:R4.fa --ref S1:S1.fa --ref S2:S2.fa \
+  --gff3 R3:R3.gff3 --gff3 R4:R4.gff3 --gff3 S1:S1.gff3 --gff3 S2:S2.gff3 \
+  --samples samples.tsv --ancestry ancestry.tsv --snp-clean \
+  --out SNP_DB_population.clean.lq.tsv --vcf-out pop_cds.vcf -t 16
+
+# 2) Whole-genome mode: coding + non-coding VCF 4.2 + simultaneous GFF3-projected #LQSNP
+lq snpdb-pop --mode genome \
+  --ref genome.fa --gff3 ref.gff3 --samples samples.tsv \
+  --chunk-mb 64 --per-sample-vcf \
+  --vcf-out pop_wholegenome.vcf --out SNP_DB_cds.lq.tsv -t 16
+
+# 3) Targeted genomic regions via BED3+ mask (e.g., regulatory / promoter / custom loci)
+lq snpdb-pop --mode genome \
+  --ref genome.fa --bed target_regions.bed --samples samples.tsv \
+  --vcf-out pop_targets.vcf -t 16
+```
+
+Key `lq snpdb-pop` options:
+
+| Option | Default | Description |
+|---|---|---|
+| `--mode cds\|genome` | `cds` | `cds`: fast CDS/transcript-targeted calling; `genome`: chunked whole-genome (coding + non-coding) |
+| `--ref [GROUP:]FASTA` | required | Reference FASTA (repeatable; named groups are aligned independently in one pass) |
+| `--gff3 [GROUP:]FILE` | — | Optional GFF3 (repeatable); extracts CDS/exon in `cds` mode, projects to `#LQSNP` in `genome` mode |
+| `--feature auto\|cds\|exon` | `auto` | GFF3 feature selection (`auto` = `CDS` per transcript if present, else `exon`) |
+| `--bed FILE` | — | Optional BED3+ target interval mask in `--mode genome` (omit for whole genome) |
+| `--samples MANIFEST.tsv` | — | Tab-separated manifest: `sample_id<TAB>lineage<TAB>r1.fq[.gz][<TAB>r2.fq[.gz]]` |
+| `--sample LIN:ID:R1[,R2]` | — | Add a single sample on the command line (repeatable) |
+| `--out FILE` | — | Output `#LQSNP` population SNP database (for `lq quant --snp-db`) |
+| `--vcf-out FILE` | — | Output standard biallelic SNV VCF 4.2 |
+| `--per-sample-vcf` | off | Emit per-sample `GT:DP:AD` columns in VCF instead of per-lineage pooled `GT:DP:AD:NC` |
+| `--snp-clean --ancestry FILE` | off | Drop directional ILS/contradictory SNPs (`AF_other - AF_own < diff`) and `0.5`-fallback sites from `--out` |
+| `--min-dp` / `--max-dp` | `3` / `200` | Per-sample read depth bounds for calling at a site |
+| `--min-called` / `--min-alt-reads` | `3` / `3` | Min called samples per lineage (else `0.5` fallback) / min pooled ALT reads |
+| `--min-qual` / `--min-af-diff` | `20` / `0.0` | Min Phred base quality / min `max(AF)-min(AF)` (`0.2` when `--snp-clean` is set) |
+| `--max-third-allele` / `--no-half-fallback` | `0.05` / off | Biallelic 3rd-allele filter / drop sites with any uncalled (`0.5`) lineage |
+| `--k` / `--w` / `--max-occ` | `19/9` (`cds`), `21/11` (`genome`), `100` | Minimizer k-mer, window size, and repeat occurrence cap |
+| `--min-match` / `--max-mm-frac` | `45` / `0.08` | Min local aligned length (bp) and max mismatch fraction |
+| `--min-mapq-diff` / `--max-ins` / `--edge-trim` | `2` / `1000` / `3` | Unique-best margin (mismatch-equiv), max FR insert size, soft-clip edge trim (bp) |
+| `--max-reads N` / `--chunk-mb N` / `-t N` | `0` / `256` (`cds`), `64` (`genome`) / `8` | Per-sample read cap (`0` = all), reference chunk budget (MB), worker threads |
+
+#### `lq snpdb-vcf` — Population SNP database from an existing VCF
+
+```bash
+lq snpdb-vcf \
+  --vcf pop.vcf.gz --gff3 genome.gff3 \
+  --sample-lists A:samples_A.txt D:samples_D.txt \
+  --feature auto --snp-clean --ancestry ancestry.tsv \
+  --min-dp 3 --max-dp 200 --min-called 3 --min-af-diff 0.2 \
+  --out SNP_DB_population.lq.tsv
+```
+
+- Complements `REF`/`ALT` bases on minus-strand (`-`) transcripts by default (`--no-strand-flip` or `LQ_COMPAT_100=1` restores legacy behavior).
+- `--feature auto|cds|exon|both` defaults to `auto` (`CDS` per transcript if present, else `exon`; `both` under `LQ_COMPAT_100=1`).
+- Supports `--no-half-fallback` and `--snp-clean --ancestry FILE`.
+
+#### `lq snpdb-msa` — MSA SNP database from phased copies
+
+```bash
+lq snpdb-msa --fasta mRNA.fa --cluster clusters.tsv --ancestry ancestry.tsv \
+  --out SNP_DB_msa.lq.tsv --threads 16 [--mafft-mode retree1|auto|fast] [--legacy-lineages]
+```
+
+#### `lq build-markers` & `lq markers` — Lineage k-mer marker construction & index caching
+
+```bash
+# Build lineage-specific marker FASTAs (modes: ancestor | ancestor_x_poly | poly)
+lq build-markers \
+  --lineage A:ancA_tx.fa --lineage D:ancD_tx.fa \
+  -o markers_dir -k 31 -t 16 [--polyploid A:polyA.fa --polyploid D:polyD.fa] [--at-gc-frac 0.8]
+
+# Pre-build shared binary marker cache (optionally cleaned against reference copies)
+lq markers --markers A:markers_dir/A.fasta --markers D:markers_dir/D.fasta \
+  --kmer-len 31 --marker-cache data/lqcore_markers.k31.clean.bin \
+  --marker-clean --fasta mRNA.fa -a ancestry.tsv --threads 16
+```
+
+#### `lq map` — Standalone built-in aligner (`lqmapper` / `lqmap` / `lqmapall`)
+
+```bash
+lq map --fasta mRNA.fa --r1 S_1.fq.gz --r2 S_2.fq.gz \
+  --aligner lqmapper --map-cache data/lqmap.k21.bin --threads 16 > S.sam
+# Permissive mode for draft / CDS-only / UTR-incomplete transcriptomes:
+lq map --fasta cds.fa --r1 S_1.fq.gz --r2 S_2.fq.gz \
+  --aligner lqmapall --map-cache data/lqmap.k21.bin --threads 16 > S.sam
+```
+
+Options: `--map-k 21`, `--map-stride 8`, `--map-max-extra 3`, `--map-max-occ 4000`, `--map-max-frag 1000`, `--map-mm-frac 0.1`, `--map-no-rescue`.
+
+#### `lq theta`, `lq quant`, `lq em` — Modular quantification & multi-node chunking
+
+```bash
+# Step 01: per-copy Theta prior
+lq theta -c clusters.tsv -f mRNA.fa -r1 S_1.fq.gz -r2 S_2.fq.gz \
+  -k 21 -t 16 -o results/S --index_dir data --index-cache data/lqcore_theta.k21.bin --binary
+
+# Single-sample quantification (supports bowtie2 / lqmapper / lqmapall / sa / --sam-in)
+lq quant --r1 S_1.fq.gz --r2 S_2.fq.gz --aligner lqmapper --map-cache data/lqmap.k21.bin \
+  --fasta mRNA.fa -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --target-ids targets.txt \
+  --markers A:A.fa --markers D:D.fa --marker-clean --snp-db SNP_DB.lq.tsv --snp-clean \
+  --lineage-rescue --threads 16 -o results/S/S.lqres
+
+# Multi-node chunking (read equivalence classes are additive)
+lq quant ... --chunk 1/4 --part-out S.part1   # repeat for i = 1..4 on separate nodes
+lq em -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --fasta mRNA.fa \
+  --parts S.part1 S.part2 S.part3 S.part4 -o results/S/S.lqres --threads 16
+```
+
+#### `lq lrpick` / `lq lrcount`, `lq extract-transcripts`, `lq matrix`, `lq export`
+
+```bash
+lq lrcount --bam longreads.bam -o LongRead_Counts.tsv --threads 8
+lq extract-transcripts --fasta ancA.fa --gff ancA.gff --workdir work --out A_tx.fa --id-prefix A
+lq matrix -r results -o orphans.tsv [--tpm-length full|eff] [--mode em|idxstats]
+lq export results/S/S.lqres -o results/S --name S
+lq export results/S/Global_Theta_Matrix.lqb -o results/S/Global_Theta_Matrix.tsv
+```
 
 ---
 
 ## Key parameters
 
 ```
---ploidy {auto,allo}        autopolyploid (copy-level) vs allopolyploid (lineage)
--t, --threads N             CPU threads (default 16)
---em-accel {none,squarem}   SQUAREM-accelerated EM (default none = the 1.0.0 EM)
+Core
+--ploidy {auto,allo}            autopolyploid (copy-level) vs allopolyploid (lineage; default allo)
+-t, --threads N                 CPU threads (default 16)
+--em-accel {squarem,none}       SQUAREM-accelerated EM (default squarem; none = plain 1.0.0 EM)
+--em-max-iter N                 max EM iterations (default 20000; 5000 under LQ_COMPAT_100=1)
+--em-min-iter N                 min EM iterations (default 50)
+--em-tol X                      convergence threshold on largest relative change (default 1e-3)
 
 Alignment
---aligner {bowtie2,lqmap,sa} default bowtie2 (RSEM settings); lqmap = built in; sa = Salmon candidates
---max-alignments N          bowtie2 alignments per fragment (default 200)
+--aligner {bowtie2,lqmapper,lqmap,lqmapall,sa}
+                                bowtie2 (default, RSEM settings) | lqmapper/lqmap (built-in, strict)
+                                | lqmapall (built-in, permissive overhang/indel/UTR-boundary)
+                                | sa (Salmon selective alignment)
+--max-alignments N              bowtie2 -k alignments per fragment (default 200)
+--salmon PATH                   salmon executable for --aligner sa
 
 EM
---nm-weight {auto,off,λ}    mismatch-count weighting (default auto)
---eff-len {eff,fld,len,off} effective-length correction (default eff; fld = truncated FLD mean)
---gc-bias                   fragment GC-bias correction of the effective lengths (1.1.0, off)
---no-pool-identical         do not pool identical-sequence genes
+--nm-weight {auto,off,λ}        mismatch-count weighting (default auto)
+--eff-len {eff,fld,len,off}     effective-length correction (default eff; fld = truncated FLD mean)
+--gc-bias                       fragment GC-bias correction of effective lengths (off)
+--no-pool-identical             do not pool identical-sequence genes
 --p-weight-specific/-conflict/-none, --p-alpha, --p-floor   lineage-probability weighting
---theta-prior-lr/-kmer/-cap Dirichlet prior from Theta (long-read anchored clusters)
+--theta-prior-lr/-kmer/-cap     Dirichlet prior from Theta (long-read anchored clusters)
 
-Theta / lineage
---kmer N                    Theta k-mer length (default 21)
---lineage-kmer N            lineage marker k-mer length (default 31)
---shrinkage F               Theta shrinkage (default 10.0); --adaptive-shrinkage
---min-lr-depth N            min long reads to anchor a cluster's Theta (default 5)
---theta-sum {compensated,plain}  float sums of Theta (default compensated = 1.0.0 under Python >= 3.12;
-                            plain = 1.0.0 under Python <= 3.11; last-digit differences)
---error-rate F              SNP base error rate (default 0.01)
---no-chimeric               SNP routes: keep lineage-chimeric reads
---marker-clean              drop marker k-mers present in a reference copy of another lineage (1.1.0, off)
---legacy-lineages           MSA SNP database with the lineage list of 1.0.0 (see Equivalence)
+Theta & lineage routes
+--kmer N                        Theta k-mer length (default 21)
+--lineage-kmer N                lineage marker k-mer length (default 31)
+--shrinkage F                   Theta shrinkage (default 10.0); --adaptive-shrinkage
+--no-paired-bonus               disable paired-end bonus in Theta
+--min-lr-depth N                min long reads to anchor a cluster's Theta (default 5)
+--theta-sum {compensated,plain} float summation in Theta (compensated = Python >= 3.12; plain <= 3.11)
+--pop-samples MANIFEST.tsv      native C++ population SNP route (`lq snpdb-pop --mode cds`)
+--vcf / --gff / --sample-lists  external population VCF SNP route (`lq snpdb-vcf`)
+--msa-snp / --phased-fasta      MSA SNP route (`lq snpdb-msa`); --legacy-lineages (1.0.0 list)
+--error-rate F                  SNP base error rate (default 0.01); --no-chimeric
+--marker-clean                  drop marker k-mers occurring in another lineage's reference copy (off)
+--snp-clean                     drop directional ILS/contradictory population SNPs vs --ancestry (off)
+--snp-clean-diff X              min AF_other - AF_own for --snp-clean (default 0.2)
+--no-snp-tie-guard              disable cross-lineage min_nm tie immunity (default on; off under LQ_COMPAT_100=1)
+--lineage-rescue                route Specific-lineage fragments absent from best candidates to their
+                                lineage copies or <cluster>|unassembled_<LINEAGE> (off)
+--unassembled-copies            inject missing-lineage copies as virtual candidates at scan time using
+                                continuous lineage posterior (mutually exclusive with --lineage-rescue; off)
+--calibrate-lineage {off,auto,force}  empirical lineage-factor calibration from uniquely aligned fragments
+--calib-min-bucket N            min unique fragments per calibration bucket (default 200)
 
---no-text                   binary outputs only (default: the 1.0.0 text files too, written after each sample, not timed)
---dry-run                   print the resolved route and exit
+Outputs & control
+--no-text                       binary outputs only (default: also export 1.0.0 text files after each sample)
+--dry-run                       print the resolved route and exit
 ```
 
 Expert override for Step 00 (environment variable): `LQ_BT2_OPTS` replaces the
@@ -497,10 +670,11 @@ Details are in the accompanying manuscript.
 
 ## Limitations
 
-- Alignment is end-to-end and pairs must be concordant: fragments with a mate
-  outside the annotated transcript (unannotated isoforms or UTR extensions) are
-  not counted. A complete transcriptome, with every allele copy as a separate
-  record, is assumed.
+- Default alignment (`bowtie2` and `lqmapper` / `lqmap`) is end-to-end and concordant:
+  fragments with a mate outside the annotated transcript (unannotated isoforms or UTR
+  extensions) are not counted. For draft, CDS-only, or UTR-incomplete annotations, use
+  `--aligner lqmapall`, which enables terminal overhang soft-clipping, ±3 bp banded
+  indels, and missing-UTR boundary mate rescue.
 - Copies identical in sequence cannot be resolved by any read; they are reported
   with equal shares.
 - Effective length uses the longest transcript of a gene (allele copies with several

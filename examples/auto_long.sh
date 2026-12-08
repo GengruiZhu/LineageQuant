@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# LineageQuant 1.1.0 example (bin/ of the build on PATH). All paths are placeholders -- edit the variables below.
+# LineageQuant 1.1.2 example (bin/ of the build on PATH). All paths are placeholders -- edit the variables below.
 # No account-specific or absolute paths are hard-coded.
 # ==============================================================================
 set -euo pipefail

@@ -136,6 +136,8 @@ struct ResultBin {
     std::vector<int64_t> rlen;
     std::vector<uint64_t> mapped, unmapped;
     uint64_t unmapped_star = 0;
+    double loglik = 0.0;                     // 1.1.1: EM log-likelihood of the sample (optional trailer of the binary)
+    bool has_ll = false;
     size_t T() const { return allele.size(); }
 };
 inline void write_result_bin(const std::string& path, const ResultBin& R) {
@@ -151,6 +153,7 @@ inline void write_result_bin(const std::string& path, const ResultBin& R) {
     o.u64(R.refs.size());
     for (size_t i = 0; i < R.refs.size(); ++i) { o.str(R.refs[i]); o.i64(R.rlen[i]); o.u64(R.mapped[i]); o.u64(R.unmapped[i]); }
     o.u64(R.unmapped_star);
+    if (R.has_ll) { o.u8(1); o.f64(R.loglik); }   // 1.1.1 trailer (absent in 1.1.0 files and with LQ_COMPAT_100)
     o.save(path);
 }
 inline void read_result_bin(const std::string& path, ResultBin& R) {
@@ -170,13 +173,19 @@ inline void read_result_bin(const std::string& path, ResultBin& R) {
     R.refs.resize(NR); R.rlen.resize(NR); R.mapped.resize(NR); R.unmapped.resize(NR);
     for (size_t i = 0; i < NR; ++i) { R.refs[i] = in.str(); R.rlen[i] = in.i64(); R.mapped[i] = in.u64(); R.unmapped[i] = in.u64(); }
     R.unmapped_star = in.u64();
+    if (in.p + 9 <= in.b.size()) { R.has_ll = in.u8() != 0; R.loglik = in.f64(); }   // 1.1.1 trailer
 }
 // text writers (the only place these formats are printed)
 inline void write_em_tsv(FILE* f, const ResultBin& R) {
     fprintf(f, "ClusterID\tAlleleID\tAncestry\tInitial_Theta\tEM_Allocated_Reads\tFinal_Theta\tEM_Iter\tEM_LogLik\n");
-    for (size_t i = 0; i < R.T(); ++i)
-        fprintf(f, "%s\t%s\t%s\t%.6f\t%.2f\t%.6f\t%d\t0\n", R.cluster[i].c_str(), R.allele[i].c_str(), R.ancestry[i].c_str(),
-                R.th0[i], R.counts[i], R.fin[i], (int)R.iter);
+    for (size_t i = 0; i < R.T(); ++i) {
+        if (R.has_ll)   // 1.1.1: the sample's EM log-likelihood (1.0.0, 1.1.0 and LQ_COMPAT_100: 0)
+            fprintf(f, "%s\t%s\t%s\t%.6f\t%.2f\t%.6f\t%d\t%.4f\n", R.cluster[i].c_str(), R.allele[i].c_str(), R.ancestry[i].c_str(),
+                    R.th0[i], R.counts[i], R.fin[i], (int)R.iter, R.loglik);
+        else
+            fprintf(f, "%s\t%s\t%s\t%.6f\t%.2f\t%.6f\t%d\t0\n", R.cluster[i].c_str(), R.allele[i].c_str(), R.ancestry[i].c_str(),
+                    R.th0[i], R.counts[i], R.fin[i], (int)R.iter);
+    }
 }
 inline void write_eff_tsv(FILE* f, const ResultBin& R) {
     fprintf(f, "Target\tLength\tEffectiveLength\tGC_Factor\n");

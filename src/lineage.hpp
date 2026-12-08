@@ -37,6 +37,9 @@ struct SnpIndex {
     std::vector<double> af;                  // population: allele frequency per lineage
     std::unordered_map<std::string, uint32_t> resolve;   // name -> tid index (exact, or "base" -> first variant)
     void load(const std::string& path);
+    // 1.1.2: drop population SNPs contradicting the reference copy's own lineage (AF_other - AF_own < min_diff,
+    // plus optional exact-0.5 low-coverage fallback sites)
+    void clean(const std::unordered_map<std::string, std::string>& anc, double min_diff, bool drop_half = true);
     int lookup(const std::string& bam_ref) const;
 };
 
@@ -52,8 +55,14 @@ public:
     std::vector<std::string> kmer_lins, snp_lins, em_lins;   // upper case
     void init(const Opts& o, const Model& M);
     // Evaluates one fragment. Returns true if the EM receives a lineage vector (pv, em_lins order).
+    // 1.1.1: *spec = index (em_lins) of the lineage of a Specific call, -1 otherwise (left unchanged if nothing is evaluated)
+    // 1.1.1 "1b": *out_hits (if non-null) receives the hit count of whichever evidence source actually
+    // produced pv/row (k-mer hits if k-mer contributed; SNP count of the selected candidate if SNP-only).
+    // Used to bin fragments into a hit-count bucket for the calibration confusion matrix. Left unchanged if
+    // eval returns false.
     bool eval(const Rec* recs, size_t n, std::string_view qname, LinScratch& s, LineageStats& st, double* pv,
-              std::string* dbg_kmer, std::string* dbg_snp, std::string* prow) const;
+              std::string* dbg_kmer, std::string* dbg_snp, std::string* prow, int* spec = nullptr,
+              long long* out_hits = nullptr) const;
 
 private:
     const Model* M_ = nullptr;
@@ -62,6 +71,7 @@ private:
     SnpIndex snp_;
     std::vector<char> valid_ref_;
     std::vector<int32_t> snp_tid_;                      // per reference: SnpIndex tid or -1
+    std::vector<int8_t> ref_snp_lin_;                   // 1.1.2: per reference index in snp_lins or -1 (cross-lineage tie guard)
     std::vector<std::string> ref_gene_dot1_, ref_gene_rdot_;   // tid.split(".")[0] / tid.rsplit(".",1)[0]
     std::vector<int> map_k_, map_s_;                     // em_lins -> index in kmer / snp vectors (-1: absent)
     double LM_ = 0, LX_ = 0;

@@ -3,10 +3,13 @@
 
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace lq {
 
@@ -209,7 +212,8 @@ void scan_batches(const ScanProducer& produce, const ScanPrepare& prepare, const
         std::vector<Rec> recs;
         std::vector<Ent> ents;
         std::vector<int> tot;
-        std::vector<double> mbuf;
+        std::vector<double> mbuf, rawf, gfac;
+        std::vector<std::pair<int64_t, uint32_t>> gk;
         std::string key, rbuf, last_rname;
         uint32_t last_rid = NOCL;
         auto rid_of = [&](std::string_view rn) -> uint32_t {
@@ -232,15 +236,37 @@ void scan_batches(const ScanProducer& produce, const ScanPrepare& prepare, const
             }
             if (prepare) prepare(*b, wid);
             std::unique_ptr<BatchOut> out(new BatchOut);
-            const size_t nf = b->fs.empty() ? 0 : b->fs.size() - 1;
+            const bool direct = !b->rfs.empty();
+            const size_t nf = direct ? (b->rfs.size() - 1) : (b->fs.empty() ? 0 : b->fs.size() - 1);
             for (size_t f = 0; f < nf; ++f) {
                 recs.clear();
-                for (uint32_t li = b->fs[f]; li < b->fs[f + 1]; ++li) {
-                    std::string_view l(b->data.data() + b->ls[li], b->ls[li + 1] - b->ls[li] - 1);
-                    Rec r;
-                    if (!parse_sam(l, r)) die("malformed SAM line (fewer than 11 fields): " + std::string(l.substr(0, 200)));
-                    r.rid = (r.flag & 4) ? NOCL : rid_of(r.rname);
-                    recs.push_back(r);
+                if (direct) {
+                    const char* rawp = b->raw.data();
+                    const char* seqp = b->seqbuf.data();
+                    const char* cigp = b->cigbuf.data();
+                    for (uint32_t ri = b->rfs[f]; ri < b->rfs[f + 1]; ++ri) {
+                        const DirectRec& dr = b->drecs[ri];
+                        Rec r;
+                        r.qname = std::string_view(rawp + dr.qn_off, dr.qn_len);
+                        r.rid = dr.rid;
+                        r.rname = (dr.rid != NOCL && dr.rid < M.refs.size()) ? std::string_view(M.refs[dr.rid]) : std::string_view("*");
+                        r.flag = dr.flag;
+                        r.pos = dr.pos;
+                        r.pnext = dr.pnext;
+                        r.tl = dr.tl;
+                        r.nm = dr.nm;
+                        r.seq = std::string_view((dr.seq_in_raw ? rawp : seqp) + dr.seq_off, dr.seq_len);
+                        r.cigar = dr.cig_len ? std::string_view(cigp + dr.cig_off, dr.cig_len) : std::string_view("*");
+                        recs.push_back(r);
+                    }
+                } else {
+                    for (uint32_t li = b->fs[f]; li < b->fs[f + 1]; ++li) {
+                        std::string_view l(b->data.data() + b->ls[li], b->ls[li + 1] - b->ls[li] - 1);
+                        Rec r;
+                        if (!parse_sam(l, r)) die("malformed SAM line (fewer than 11 fields): " + std::string(l.substr(0, 200)));
+                        r.rid = (r.flag & 4) ? NOCL : rid_of(r.rname);
+                        recs.push_back(r);
+                    }
                 }
                 out->n_rec += (long long)recs.size();
                 out->n_frag += 1;
@@ -289,12 +315,114 @@ void scan_batches(const ScanProducer& produce, const ScanPrepare& prepare, const
                 // lineage P for this fragment
                 double pvb[8];
                 const double* pv = nullptr;
+                int spec = -1;
+                // 1.1.1 "1b": pass 1 (cfg.calib_accs) and pass 2 (cfg.calib) both need the hit count behind pv;
+                // pass 0/normal runs (--calibrate-lineage off) skip it, matching eval()'s own "left unchanged
+                // if nothing is evaluated" contract -- zero extra cost on the uncalibrated path.
+                long long calib_hits = 0;
+                const bool need_hits = cfg.calib_accs || cfg.calib;
                 if (cfg.LE) {
                     if (cfg.LE->eval(recs.data(), recs.size(), recs[0].qname, lsc, acc.ls, pvb,
                                      cfg.dbg_kmer ? &out->dk : nullptr, cfg.dbg_snp ? &out->ds : nullptr,
-                                     cfg.pvals_out ? &out->pr : nullptr))
+                                     cfg.pvals_out ? &out->pr : nullptr, o.lineage_rescue ? &spec : nullptr,
+                                     need_hits ? &calib_hits : nullptr))
                         pv = pvb;
                 }
+                // 1.1.1 "1b" pass 1: accumulate (hits, true lineage, marker's call) from uniquely-aligned
+                // fragments only -- their true lineage is their own single candidate's ancestry, so this is
+                // exactly the "uniquely aligned fragments" calibration set of article/lq_rethink section 3.
+                // Pass 1 never builds equivalence classes (the Evidence it would produce is discarded by the
+                // caller, which only wants the filled CalibAcc back) -- skip straight to the next fragment.
+                if (cfg.calib_accs) {
+                    if (ents.size() == 1 && pv) {
+                        const int true_l = M.tlin[ents[0].t];   // -1: no ancestry row, unusable as ground truth
+                        if (true_l >= 0) {
+                            size_t call_l = 0;
+                            for (size_t l = 1; l < L; ++l) if (pv[l] > pv[call_l]) call_l = l;
+                            cfg.calib_accs[wid].add(calib_hits, (size_t)true_l, call_l);
+                        }
+                    }
+                    continue;
+                }
+                // 1.1.1 "1b" pass 2: the marker's call for THIS fragment (argmax of the raw pv, one scalar per
+                // fragment) and its hit-count bucket; factor_of below looks up P(this call | each candidate's
+                // true lineage) in the matrix instead of candidate's raw pv[true lineage].
+                int calib_bucket = -1;
+                size_t calib_call = 0;
+                if (cfg.calib && pv) {
+                    for (size_t l = 1; l < L; ++l) if (pv[l] > pv[calib_call]) calib_call = l;
+                    calib_bucket = cfg.calib->bucket_of(calib_hits);
+                }
+                const bool RSC = o.lineage_rescue && spec >= 0;   // 1.1.1: the class carries its Specific lineage
+                // 1.1.1 "1c" (--unassembled-copies, mutually exclusive with --lineage-rescue above): if every
+                // real candidate of this fragment (ents, whatever its size -- unlike --lineage-rescue this is
+                // not restricted to a unique alignment) falls in the SAME cluster, and that cluster is missing
+                // some lineage l with continuous marker support pv[l] on THIS fragment, inject that lineage's
+                // unassembled-copy target as an extra candidate, tied with the best real candidate (e0=best,
+                // e1=0 so its nm_weight penalty below computes to exactly 0 -- no bonus, no penalty). It then
+                // flows through the ordinary multi-candidate path below unmodified: factor_of(vt) reads
+                // M.tlin[vt]=l and M.POOLG[vt]={} exactly like a real target with that lineage, so "1a"'s
+                // cluster-mean rescaling and "1b"'s calibrated lookup already apply to it with no extra code --
+                // it only needs to be a legitimate member of cluster `uci` in M (see create_unassembled_targets).
+                // 2026-12-03 fix (unassembled_copies_selftest caught this): the "no signal" guard must NOT
+                // compare against o.p_floor. pv[] is already clamped to >= o.p_floor by LineageEngine::eval
+                // (that floor exists to keep the EM's multiplicative chain away from a literal zero, not to
+                // mark "no evidence"), so pv[l] <= o.p_floor is true only when pv[l] lands EXACTLY on the
+                // floor -- which Beta-smoothed k-mer/SNP posteriors essentially never do, even for a lineage
+                // with zero real support (smoothing leaves it a small positive residual, observed as high as
+                // 0.0076 on synthetic all-clean-signal data). The comparison must ask "more likely than a
+                // uniform guess across the L lineages", not "exactly at the numerical floor".
+                if (o.unassembled_copies && pv && !M.cl_unassembled.empty()) {
+                    uint32_t uci = NOCL;
+                    bool one_cl = !ents.empty();
+                    for (auto& e : ents) {
+                        const uint32_t c2 = (M.has_cl[e.t] && M.cl_int[e.t] != NOCL) ? M.cl_int[e.t] : NOCL;
+                        if (c2 == NOCL || (uci != NOCL && c2 != uci)) { one_cl = false; break; }
+                        uci = c2;
+                    }
+                    if (one_cl && uci != NOCL) {
+                        const double uniform = 1.0 / (double)L;
+                        for (size_t l = 0; l < L; ++l) {
+                            const uint32_t vt = M.cl_unassembled[(size_t)uci * L + l];
+                            if (vt == NOCL || pv[l] <= uniform) continue;   // lineage present, or no better-than-chance signal
+                            ents.push_back({vt, best, 0});
+                        }
+                    }
+                }
+                // 1.1.1: P(candidate's lineage); 1/L only for a target with no lineage in the ancestry table
+                // (an unknown lineage is treated as uniformly drawn). Orphans that do carry a lineage are labelled
+                // in Model::set_lineages and get their P like any allele copy.
+                // 1.1.1 "1b": when cfg.calib is set, P(candidate's lineage) is replaced by the calibrated
+                // P(calib_call | candidate's true lineage) from the confusion matrix (same cluster-pool
+                // averaging as the uncalibrated path) -- see article/lq_rethink section 3, "1b".
+                auto factor_of = [&](uint32_t t) {
+                    double fct;
+                    const auto& mem = M.POOLG[t];
+                    if (!cfg.calib) {
+                        if (mem.empty()) fct = M.tlin[t] >= 0 ? pv[M.tlin[t]] : 1.0 / (double)L;
+                        else {
+                            mbuf.clear();
+                            for (uint32_t m : mem) mbuf.push_back(M.tlin[m] >= 0 ? pv[M.tlin[m]] : 1.0 / (double)L);
+                            fct = np_sum(mbuf) / (double)mbuf.size();
+                        }
+                    } else {
+                        if (mem.empty())
+                            fct = M.tlin[t] >= 0 ? cfg.calib->get(calib_bucket, (size_t)M.tlin[t], calib_call, o.p_floor) : 1.0 / (double)L;
+                        else {
+                            mbuf.clear();
+                            for (uint32_t m : mem)
+                                mbuf.push_back(M.tlin[m] >= 0 ? cfg.calib->get(calib_bucket, (size_t)M.tlin[m], calib_call, o.p_floor) : 1.0 / (double)L);
+                            fct = np_sum(mbuf) / (double)mbuf.size();
+                        }
+                    }
+                    return py_round4(fct);
+                };
+                auto has_lin = [&](uint32_t t, int l) {
+                    const auto& mem = M.POOLG[t];
+                    if (mem.empty()) return M.tlin[t] == l;
+                    for (uint32_t m : mem) if (M.tlin[m] == l) return true;
+                    return false;
+                };
                 if (cfg.dbg_frag) {          // Read_Name  N  target:extra_mismatches,...  P(lineages) | NA
                     std::string& d = out->df;
                     d.append(recs[0].qname);
@@ -313,6 +441,22 @@ void scan_batches(const ScanProducer& produce, const ScanPrepare& prepare, const
                         for (size_t l = 0; l < L; ++l) { snprintf(nb, sizeof nb, "\t%.4f", pv[l]); d.append(nb); }
                     } else for (size_t l = 0; l < L; ++l) d.append("\tNA");
                     d.push_back('\n');
+                }
+                if (ents.size() == 1 && RSC && M.has_cl[ents[0].t] && !has_lin(ents[0].t, spec)) {
+                    // 1.1.1: a uniquely aligned fragment whose Specific lineage differs from its copy -> class of one
+                    const size_t n1 = 1;
+                    key.clear();
+                    key.append((const char*)&n1, sizeof n1);
+                    key.append((const char*)&ents[0].t, sizeof ents[0].t);
+                    key.push_back(pv ? 1 : 0);
+                    if (pv) { double fct = factor_of(ents[0].t); key.append((const char*)&fct, sizeof fct); }
+                    key.push_back(0);
+                    key.push_back('R');
+                    key.push_back((char)spec);
+                    out->kind.push_back(3);
+                    out->koff.push_back(out->keys.size());
+                    out->keys.append(key);
+                    continue;
                 }
                 if (ents.size() == 1) {
                     out->kind.push_back(1);
@@ -336,26 +480,73 @@ void scan_batches(const ScanProducer& produce, const ScanPrepare& prepare, const
                 key.clear();
                 key.append((const char*)&n, sizeof n);
                 for (auto& e : ents) key.append((const char*)&e.t, sizeof e.t);
-                if (!pv && !has_dn) {
+                if (!pv && !has_dn && !RSC) {
                     out->kind.push_back(2);
                 } else {
                     key.push_back(pv ? 1 : 0);
                     if (pv) {
-                        for (auto& e : ents) {
-                            double fct;
-                            const auto& mem = M.POOLG[e.t];
-                            if (mem.empty()) fct = M.tlin[e.t] >= 0 ? pv[M.tlin[e.t]] : 1.0 / (double)L;
-                            else {
-                                mbuf.clear();
-                                for (uint32_t m : mem) mbuf.push_back(M.tlin[m] >= 0 ? pv[M.tlin[m]] : 1.0 / (double)L);
-                                fct = np_sum(mbuf) / (double)mbuf.size();
+                        // 1a (1.1.1; LQ_COMPAT_LINEAGE=1, or LQ_COMPAT_100=1 without an explicit LQ_COMPAT_LINEAGE, reverts to the
+                        // raw per-target P(lineage|r), as in 1.1.0/1.0.0): a lineage call only arbitrates between candidates of the SAME
+                        // cluster. Group this class's candidates by cluster -- an orphan, or a cluster
+                        // with no OTHER candidate present in this class, is its own group of one -- and
+                        // give a group of one the neutral factor 1.0: there is nothing within it left to
+                        // decide. A group of >= 2 is rescaled by its own mean, which keeps the
+                        // within-cluster odds exactly (f_a/f_b unchanged) and cancels out of the E-step
+                        // softmax whenever that group is the WHOLE class (no change for an ordinary
+                        // within-cluster call); it only stops a decisive within-cluster call from also
+                        // outweighing an orphan or a different cluster sharing the same ambiguous
+                        // alignment.
+                        if (o.lineage_legacy) {
+                            for (auto& e : ents) {
+                                double fct = factor_of(e.t);
+                                key.append((const char*)&fct, sizeof fct);
                             }
-                            fct = py_round4(fct);
-                            key.append((const char*)&fct, sizeof fct);
+                        } else {
+                            rawf.resize(n);
+                            for (size_t i = 0; i < n; ++i) rawf[i] = factor_of(ents[i].t);
+                            gk.resize(n);
+                            for (size_t i = 0; i < n; ++i) {
+                                uint32_t t = ents[i].t;
+                                bool incl = M.has_cl[t] && M.cl_int[t] != NOCL;
+                                gk[i] = {incl ? (int64_t)M.cl_int[t] : -(int64_t)i - 1, (uint32_t)i};
+                            }
+                            std::sort(gk.begin(), gk.end());
+                            gfac.assign(n, 1.0);
+                            for (size_t i = 0; i < n; ) {
+                                size_t j = i;
+                                while (j < n && gk[j].first == gk[i].first) ++j;
+                                if (j - i >= 2) {
+                                    double s = 0;
+                                    for (size_t x = i; x < j; ++x) s += rawf[gk[x].second];
+                                    double m = s / (double)(j - i);
+                                    if (m > 0) for (size_t x = i; x < j; ++x) gfac[gk[x].second] = rawf[gk[x].second] / m;
+                                }
+                                i = j;
+                            }
+                            for (size_t i = 0; i < n; ++i) {
+                                double fct = py_round4(gfac[i]);
+                                key.append((const char*)&fct, sizeof fct);
+                            }
+                            // Internal diagnostic only (tests/cluster_norm_selftest.sh), not in --help/CHANGELOG as
+                            // a user-facing flag, same spirit as LQ_COMPAT_100/LQ_COMPAT_LINEAGE: env-gated so the
+                            // getenv() check only runs inside this already-conditional 1a branch (negligible cost,
+                            // nothing printed unless explicitly asked for). One line per fragment that reaches this
+                            // branch; a test with one equivalence-class shape prints the same numbers every time.
+                            if (getenv("LQ_DEBUG_1A")) {
+                                // gk is sorted by (group, target-index) above; map each target i back to its OWN
+                                // group id (gk[i].first after the sort is the i-th SORTED entry's group, not
+                                // target i's -- indexing it directly here printed the wrong target/group pairing).
+                                std::vector<int64_t> grp_of(n);
+                                for (size_t x = 0; x < n; ++x) grp_of[gk[x].second] = gk[x].first;
+                                for (size_t i = 0; i < n; ++i)
+                                    fprintf(stderr, "[1a-debug] n=%zu t=%u(%s) raw=%.6f grp=%lld gfac=%.6f\n",
+                                            n, ents[i].t, M.names[ents[i].t].c_str(), rawf[i], (long long)grp_of[i], gfac[i]);
+                            }
                         }
                     }
                     key.push_back(has_dn ? 1 : 0);
                     if (has_dn) for (size_t i = 0; i < n; ++i) key.append((const char*)&tot[i], sizeof(int));
+                    if (RSC) { key.push_back('R'); key.push_back((char)spec); }
                     out->kind.push_back(3);
                 }
                 out->koff.push_back(out->keys.size());

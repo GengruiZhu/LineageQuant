@@ -1,4 +1,4 @@
-// LineageQuant 1.1.0 -- one executable, C++ only
+// LineageQuant 1.1.2 -- one executable, C++ only
 //
 //   lq <command> ...                (bin/lq; bin/lineagequant is the same with the long name)
 //   lqcore <command> ...            (bin/lqcore: the engine name of 0.x / 1.0.0 scripts)
@@ -9,7 +9,7 @@
 #include <sched.h>
 
 #ifndef LQ_VERSION
-#define LQ_VERSION "1.1.0"
+#define LQ_VERSION "1.1.2"
 #endif
 
 namespace lq {
@@ -25,6 +25,7 @@ int matrix_main(int argc, char** argv);
 int pipeline_main(int argc, char** argv);
 int snpdb_msa_main(int argc, char** argv);
 int snpdb_vcf_main(int argc, char** argv);
+int snpdb_pop_main(int argc, char** argv);
 int build_markers_main(int argc, char** argv);
 int extract_tx_main(int argc, char** argv);
 int normalize_clusters_main(int argc, char** argv);
@@ -48,7 +49,8 @@ static void usage(const char* prog, bool engine_name) {
                  "  extract-transcripts  progenitor genome + GFF -> transcript FASTA (seqid reconciliation, gffread)\n"
                  "  build-markers        lineage-specific k-mer markers (KMC)\n"
                  "  snpdb-msa            SNP database from MAFFT alignments of the copies of each cluster\n"
-                 "  snpdb-vcf            SNP database from a population VCF\n\n"
+                 "  snpdb-vcf            SNP database from a population VCF (1.1.2: minus-strand fix + --snp-clean)\n"
+                 "  snpdb-pop            native C++ population SNP caller & DB/VCF builder (default CDS; --mode genome)\n\n"
                  "outside the pipeline\n"
                  "  matrix               genome-wide expression matrix (RawReads + TPM per sample) from the .lqres files\n"
                  "  export               .lqres / .lqb binary outputs -> the text files of LineageQuant 1.0.0\n"
@@ -101,6 +103,7 @@ int main(int argc, char** argv) {
     if (cmd == "matrix") return lq::matrix_main(n, v);
     if (cmd == "snpdb-msa") return lq::snpdb_msa_main(n, v);
     if (cmd == "snpdb-vcf") return lq::snpdb_vcf_main(n, v);
+    if (cmd == "snpdb-pop") return lq::snpdb_pop_main(n, v);
     if (cmd == "build-markers") return lq::build_markers_main(n, v);
     if (cmd == "extract-transcripts") return lq::extract_tx_main(n, v);
     if (cmd == "normalize-clusters") return lq::normalize_clusters_main(n, v);

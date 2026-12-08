@@ -1,5 +1,10 @@
 # LineageQuant 整合架构设计 (v3 — Auto-Routing Edition)
 
+> **1.1.2 说明（2026-12-07）**：在 1.1.0 架构上新增（1）原生 C++ 群体 SNP 建库器 `lq snpdb-pop`
+> （CDS 与全基因组两种模式，零外部工具、零 BAM）；（2）`lqmapper`（严格）/ `lqmapall`（宽松）双内置比对器，
+> 二者共享同一索引缓存；（3）运行时 `--snp-clean` 定向清洗与跨谱系 `min_nm` 平局免疫。
+> 路由、文件格式与默认定量行为不变。详见 `CHANGELOG.md` 1.1.2 与 `docs/USAGE_zh.md`。
+>
 > **1.1.0 说明（2026-10-26）**：LineageQuant 1.1.0 是一个 C++ 程序（`lineagequant`，源码 `src/`），路由逻辑与本文一致，
 > 每一步换成同名子命令：Theta = `theta`，Step 00/02/02b/03 = `quant`（一趟、不写 BAM 与逐 read 概率表），
 > Step 00b = `lrcount`，SNP 库 = `snpdb-msa` / `snpdb-vcf`，marker = `extract-transcripts` + `build-markers`，

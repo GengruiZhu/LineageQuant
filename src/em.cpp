@@ -20,12 +20,20 @@ static void em_usage() {
     std::fprintf(stderr,
         "usage: lq em -a ANCESTRY (--bam BAM | --sam SAM|- | --parts P1 [P2 ...]) [-t THETA] [-p PVALS]\n"
         "                 [-o OUT.tsv | -o S.lqres (binary)] [--fasta FA] [--no-pool] [--threads N] [--workers N] [--eff-len off|len|eff]\n"
-        "                 [--frag-len F] [--min-eff-len L] [--max-iter N] [--min-iter N] [--tol X]\n"
+        "                 [--frag-len F] [--min-eff-len L] [--max-iter N] [--min-iter N] [--tol X] [--em-accel squarem|none]\n"
         "                 [--init theta|uniform] [--nm-weight auto|off|LAMBDA]\n"
         "                 [--p-weight-specific W] [--p-weight-conflict W] [--p-weight-none W]\n"
         "                 [--p-alpha A] [--p-floor F] [--theta-prior-lr X] [--theta-prior-kmer X]\n"
         "                 [--theta-prior-cap X] [--idxstats-out FILE]\n"
-        "        1.1.0: [--eff-len fld] [--gc-bias (needs --fasta; with --parts the parts need the GC histogram)] [--eff-out FILE]\n");
+        "        1.1.0: [--eff-len fld] [--gc-bias (needs --fasta; with --parts the parts need the GC histogram)] [--eff-out FILE]\n"
+        "        1.1.1: [--lineage-rescue] (parts written by `lq quant --lineage-rescue`)\n"
+        "        1.1.1 \"1c\": [--unassembled-copies] (--parts written by `lq quant --unassembled-copies` only; needed\n"
+        "               here too, to recreate the same virtual targets for the merge -- --bam/--sam with a -p pvals table\n"
+        "               cannot inject it, dies if given)\n"
+        "        1.1.1 defaults: --em-accel squarem --max-iter 20000 --min-iter 50 --tol 1e-3; EM_LogLik = log-likelihood of the\n"
+        "               estimate; clusters with < 1 fragment: Final_Theta = Initial_Theta. LQ_COMPAT_100=1: the EM of 1.0.0\n"
+        "               (implies LQ_COMPAT_LINEAGE=1 unless set explicitly). LQ_COMPAT_LINEAGE=1: the lineage factor of 1.0.0 /\n"
+        "               1.1.0 (single global P(lineage|r), not grouped by cluster); independent of LQ_COMPAT_100, see scan.cpp\n");
 }
 
 namespace {
@@ -103,7 +111,9 @@ int em_main(int argc, char** argv) {
     const bool POOL_ON = !a.fasta.empty() && !a.no_pool;
     logm("[INFO] EM (global) | eff-len=" + a.eff_len + (a.gc_bias ? " + GC bias" : "") + " | identical-sequence pooling=" + (POOL_ON ? "on" : "off") +
          " | nm-weight=" + a.nm_weight + " | init=" + a.init + " | tol=" + pyfloat(a.tol) +
-         " max_iter=" + std::to_string(a.max_iter) + " | engine=lqcore threads=" + std::to_string(a.threads));
+         " max_iter=" + std::to_string(a.max_iter) + " accel=" + a.em_accel + (a.compat100 ? " (LQ_COMPAT_100)" : "") +
+         (a.lineage_legacy ? " (LQ_COMPAT_LINEAGE)" : "") +
+         " | engine=lqcore threads=" + std::to_string(a.threads));
 
     Model M;
     M.load_theta_ancestry(a);
@@ -115,6 +125,11 @@ int em_main(int argc, char** argv) {
         M.set_refs(refs, lens);
         M.build_targets(a);
         M.set_lineages(lins);
+        if (a.unassembled_copies) {   // 1.1.1 "1c": must match the quant side's M exactly (same inputs ->
+            if (lins.empty())        // same targets, deterministically) or merge_part's fingerprint check dies
+                logm("[WARN] --unassembled-copies: this part has no lineage evidence -- nothing to inject, ignoring the flag");
+            else M.create_unassembled_targets();
+        }
         ev.init(M.T, M.refs.size());
         double t0 = wall();
         for (auto& p : a.parts) merge_part(p, M, ev);
@@ -136,6 +151,14 @@ int em_main(int argc, char** argv) {
             pt.load(a.pvals, a);
             M.set_lineages(pt.lineages);
         }
+        // 1.1.1 "1c": this --bam/--sam (+ -p pvals table) path never builds a live LineageEngine (cfg.LE stays
+        // null below, only cfg.PT is set) -- the fragment's marker posterior (pv) is looked up from the table
+        // AFTER scan.cpp's per-fragment injection point, too late for it to see any missing-lineage candidate.
+        // Rather than silently create targets that scan.cpp's injection can never reach (0 reads, no warning
+        // the user would notice), die up front: --unassembled-copies needs `lq quant`/`lq run` (live markers).
+        if (a.unassembled_copies)
+            die("--unassembled-copies needs a live LineageEngine (--markers/--ancestor via `lq quant`/`lq run`); "
+                "`lq em --bam/--sam` with a -p pvals table cannot inject it here.");
         ev.init(M.T, M.refs.size());
         ScanCfg cfg;
         cfg.M = &M;
@@ -159,6 +182,7 @@ int em_main(int argc, char** argv) {
         log_records(ev, sfmt("  [scan %.0fs]", wall() - ts));
     }
     if (!a.idxstats_out.empty()) write_idxstats(a.idxstats_out, M, ev);
+    apply_lineage_rescue(M, ev, a);
     solve_em(M, ev, a, T0);
     return 0;
 }

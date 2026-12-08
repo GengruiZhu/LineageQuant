@@ -7,11 +7,12 @@ set -u
 P100=$(readlink -f "${1:?path to the lineagequant/ directory of LineageQuant 1.0.0}")
 H=$(cd "$(dirname "$0")/.." && pwd); T=$H/tests; LQ=$H/bin/lq; LQC=$H/bin/lqcore
 [ -x "$LQ" ] && [ -x "$LQC" ] || { echo "build first: bash build.sh"; exit 2; }
-[ "$("$LQ" version)" = "lq 1.1.0" ] && [ "$("$H/bin/lineagequant" version)" = "lineagequant 1.1.0" ] && [ "$("$LQC" version)" = "lqcore 1.1.0" ] \
-  || { echo "bin/lq, bin/lineagequant, bin/lqcore must all be 1.1.0: bash build.sh"; exit 2; }
+[ "$("$LQ" version)" = "lq 1.1.2" ] && [ "$("$H/bin/lineagequant" version)" = "lineagequant 1.1.2" ] && [ "$("$LQC" version)" = "lqcore 1.1.2" ] \
+  || { echo "bin/lq, bin/lineagequant, bin/lqcore must all be 1.1.2: bash build.sh"; exit 2; }
 [ -s "$P100/core/em_global.py" ] || { echo "$P100 is not the lineagequant/ directory of LineageQuant 1.0.0"; exit 2; }
 python3 -c "import numpy, pandas" || { echo "python3 with numpy and pandas needed"; exit 2; }
 export PYTHONDONTWRITEBYTECODE=1
+export LQ_COMPAT_100=1   # 1.1.1: compare with the EM of 1.0.0 (plain EM, --max-iter 5000); new defaults: tests/em_defaults_selftest.sh
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 declare -a NAME=() RES=()   # : must be empty: an exported NAME=... would otherwise become element 0
 t () {   # name command...

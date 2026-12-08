@@ -1,4 +1,4 @@
-// lqcore -- lqmap (see lqmap.hpp)
+// lqcore -- lqmap / lqmapper / lqmapall (see lqmap.hpp)
 #include "lqmap.hpp"
 
 #include "sam.hpp"
@@ -11,6 +11,9 @@
 #include <thread>
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+#if defined(__SSE4_2__)
+#include <nmmintrin.h>
 #endif
 
 namespace lq {
@@ -156,26 +159,23 @@ bool MapIndex::load(const std::string& path, const std::string& sig) {
     auto rd = [&](void* p, size_t n) { return n == 0 || fread(p, 1, n, f) == n; };
     auto rv = [&](auto& v) {
         uint64_t n = 0;
-        if (!rd(&n, 8) || n > (1ULL << 36)) return false;
+        if (!rd(&n, 8)) return false;
         v.resize(n);
         return rd(v.data(), n * sizeof(v[0]));
     };
-    char m[8];
+    char mg[8];
     uint64_t sl = 0, nn = 0;
-    int32_t hd[3];
-    bool ok = rd(m, 8) && memcmp(m, MX_MAGIC, 8) == 0 && rd(&sl, 8) && sl < (1u << 20);
-    std::string s(ok ? sl : 0, '\0');
-    ok = ok && rd(&s[0], sl) && s == sig && rd(hd, sizeof hd) && hd[0] == k && rd(&nn, 8) && nn < (1u << 30);
-    if (ok) {
-        lowbits = hd[1]; b = hd[2];
-        names.resize(nn);
-        for (auto& n : names) {
-            uint64_t l = 0;
-            ok = ok && rd(&l, 8) && l < 65536;
-            if (!ok) break;
-            n.resize(l);
-            ok = rd(&n[0], l);
-        }
+    if (!rd(mg, 8) || memcmp(mg, MX_MAGIC, 8) != 0 || !rd(&sl, 8) || sl > (1u << 20)) { fclose(f); return false; }
+    std::string fsig(sl, '\0');
+    int32_t hd[3] = {0, 0, 0};
+    if (!rd(fsig.data(), sl) || fsig != sig || !rd(hd, sizeof hd) || !rd(&nn, 8) || nn == 0) { fclose(f); return false; }
+    k = hd[0]; lowbits = hd[1]; b = hd[2];
+    names.resize(nn);
+    bool ok = true;
+    for (uint64_t i = 0; i < nn && ok; ++i) {
+        uint64_t l = 0;
+        ok = rd(&l, 8) && l < (1u << 20);
+        if (ok) { names[i].resize(l); ok = rd(names[i].data(), l); }
     }
     ok = ok && rv(lens) && rv(tstart) && rv(seq) && rv(off) && rv(low) && rv(pos);
     fclose(f);
@@ -198,11 +198,25 @@ void Mapper::encode(std::string_view s, int m) {
 }
 
 // mismatches: mm = both ACGT and different (scored), nm = any difference or ambiguous base (the NM tag)
+// 1.1.2: SSE4.2 SIMD vectorized (16 bp/iter) -- 100% bit-for-bit identical to scalar verification.
 bool Mapper::verify(const uint8_t* q, int L, uint64_t g, int maxmm, int& mm, int& nm) const {
     const uint8_t* r = X_.seq.data() + g;
     int a = 0, n = 0, amb = 0;
     const int nceil = (int)(o_.n_ceil_frac * L);
     int i = 0;
+#if defined(__SSE4_2__)
+    const __m128i v4 = _mm_set1_epi8(4);
+    for (; i + 16 <= L; i += 16) {
+        const __m128i vx = _mm_loadu_si128((const __m128i*)(q + i));
+        const __m128i vy = _mm_loadu_si128((const __m128i*)(r + i));
+        const uint32_t ambm = (uint32_t)_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(vx, v4), _mm_cmpeq_epi8(vy, v4)));
+        const uint32_t neqm = ((uint32_t)~_mm_movemask_epi8(_mm_cmpeq_epi8(vx, vy))) & 0xFFFFu;
+        amb += __builtin_popcount(ambm);
+        n += __builtin_popcount(neqm | ambm);
+        a += __builtin_popcount(neqm & ~ambm);
+        if (a > maxmm || amb > nceil) return false;
+    }
+#else
     for (; i + 16 <= L; i += 16) {
         for (int j = 0; j < 16; ++j) {
             const uint8_t x = q[i + j], y = r[i + j];
@@ -213,6 +227,7 @@ bool Mapper::verify(const uint8_t* q, int L, uint64_t g, int maxmm, int& mm, int
         }
         if (a > maxmm || amb > nceil) return false;
     }
+#endif
     for (; i < L; ++i) {
         const uint8_t x = q[i], y = r[i];
         const int ab = (x == 4) | (y == 4);
@@ -226,67 +241,272 @@ bool Mapper::verify(const uint8_t* q, int L, uint64_t g, int maxmm, int& mm, int
     return true;
 }
 
+// 1.1.2 (lqmapall): compact banded Levenshtein alignment (half-bandwidth = o_.max_indel <= 4)
+// Aligns q[0..L) against r[0..ravail) allowing up to W insertions/deletions and free start offset within [0..min(W, ravail)).
+// Produces exact SAM CIGAR (M/I/D) and NM (substitutions + indels; N treated as 0-cost for mm budget, counted in NM).
+bool Mapper::verify_banded(const uint8_t* q, int L, uint64_t g, int ravail, int maxmm, int& nm_out, int& r_span, std::string& cig_out) const {
+    const int W = std::min(o_.max_indel, 4);
+    const int BW = 2 * W + 1;
+    if (L <= 0 || ravail < std::max(1, L - W)) return false;
+    const uint8_t* r = X_.seq.data() + g;
+    const int INF = 1000000;
+    // Small stack-allocated DP tables for reads up to 512 bp (heap fallback for longer)
+    const int rows = L + 1;
+    int stack_dp[2][9];
+    uint8_t stack_bt[513 * 9];
+    std::vector<uint8_t> heap_bt;
+    uint8_t* bt = rows <= 513 ? stack_bt : (heap_bt.resize((size_t)rows * (size_t)BW), heap_bt.data());
+
+    int* prev = stack_dp[0];
+    int* cur = stack_dp[1];
+    for (int d = 0; d < BW; ++d) prev[d] = INF;
+    // Start at r_idx = 0 (offset d = W -> shift 0)
+    prev[W] = 0;
+    for (int d = W + 1; d < BW && (d - W) <= ravail; ++d) {
+        prev[d] = d - W;  // deletion at start
+        bt[d] = 2;
+    }
+
+    int n_amb_q = 0;
+    for (int i = 0; i < L; ++i) if (q[i] == 4) ++n_amb_q;
+    if (n_amb_q > (int)(o_.n_ceil_frac * L)) return false;
+
+    for (int i = 1; i <= L; ++i) {
+        int row_min = INF;
+        uint8_t* btr = bt + (size_t)i * (size_t)BW;
+        const uint8_t qb = q[i - 1];
+        for (int b = 0; b < BW; ++b) {
+            const int j = i + (b - W);  // 1-based ref index
+            if (j < 0 || j > ravail) { cur[b] = INF; btr[b] = 0; continue; }
+            int best = INF;
+            uint8_t op = 0;
+            // match/mismatch: (i-1, j-1) -> same band index b
+            if (j >= 1 && prev[b] < INF) {
+                const uint8_t rb = r[j - 1];
+                const int cost = (qb == 4 || rb == 4) ? 0 : (qb != rb ? 1 : 0);
+                best = prev[b] + cost;
+                op = 0;  // M
+            }
+            // insertion in read: (i-1, j) -> band index b+1
+            if (b + 1 < BW && prev[b + 1] + 1 < best) {
+                best = prev[b + 1] + 1;
+                op = 1;  // I
+            }
+            // deletion from ref: (i, j-1) -> band index b-1
+            if (b > 0 && cur[b - 1] + 1 < best) {
+                best = cur[b - 1] + 1;
+                op = 2;  // D
+            }
+            cur[b] = best;
+            btr[b] = op;
+            if (best < row_min) row_min = best;
+        }
+        if (row_min > maxmm) return false;
+        std::swap(prev, cur);
+    }
+
+    // Best end cell on row L
+    int best_b = -1, best_ed = maxmm + 1;
+    for (int b = 0; b < BW; ++b) {
+        const int j = L + (b - W);
+        if (j < 1 || j > ravail) continue;
+        if (prev[b] < best_ed || (prev[b] == best_ed && std::abs(b - W) < std::abs(best_b - W))) {
+            best_ed = prev[b];
+            best_b = b;
+        }
+    }
+    if (best_b < 0 || best_ed > maxmm) return false;
+
+    r_span = L + (best_b - W);
+    // Backtrack CIGAR & count true NM (including N)
+    char ops[520];
+    std::vector<char> heap_ops;
+    int nops = 0;
+    int ci = L, cb = best_b;
+    int true_nm = 0;
+    while (ci > 0 || cb != W) {
+        const int cj = ci + (cb - W);
+        const uint8_t op = bt[(size_t)ci * (size_t)BW + (size_t)cb];
+        char ch = 'M';
+        if (op == 0 && ci > 0 && cj > 0) {
+            const uint8_t qb = q[ci - 1], rb = r[cj - 1];
+            if (qb != rb || qb == 4 || rb == 4) ++true_nm;
+            --ci;
+            ch = 'M';
+        } else if (op == 1 && ci > 0) {
+            ++true_nm;
+            --ci; ++cb;
+            ch = 'I';
+        } else if (op == 2 && cj > 0) {
+            ++true_nm;
+            --cb;
+            ch = 'D';
+        } else {
+            return false;
+        }
+        if (nops < 520) ops[nops++] = ch;
+        else {
+            if (heap_ops.empty()) heap_ops.assign(ops, ops + nops);
+            heap_ops.push_back(ch);
+            ++nops;
+        }
+    }
+    cig_out.clear();
+    const char* opptr = heap_ops.empty() ? ops : heap_ops.data();
+    for (int k = nops - 1; k >= 0;) {
+        char c = opptr[k];
+        int run = 0;
+        while (k >= 0 && opptr[k] == c) { ++run; --k; }
+        put_uint(cig_out, (unsigned)run);
+        cig_out.push_back(c);
+    }
+    nm_out = true_nm;
+    return true;
+}
+
 void Mapper::seeds(int m, int L, int maxmm, bool mm1) {
     auto& H = h_[m];
     if (!mm1) H.clear();
     const size_t had = H.size();
     const int K = X_.k;
     if (L < K) return;
+    const uint64_t kmask = (1ULL << (2 * K)) - 1;
+    const int low_bases = X_.lowbits / 2;
+    const int high_bases = K - low_bases;
+    // In mm1 mode: stride_mm1 <= low_bases/2 ensures any single-mismatch 21-mer starting at p >= high_bases
+    // lands in the lowbits suffix of at least one seed and is found in ONE contiguous bucket scan (L1 cache line)!
+    const int step = mm1 ? std::max(1, std::min(o_.stride, std::max(1, low_bases / 2))) : o_.stride;
+    const bool perm = o_.permissive;
+    const int min_ov = std::min(L, std::max(35, L / 3));
+
     for (int pass = 0; pass < 2; ++pass) {
         const uint32_t cap = pass == 0 ? (uint32_t)o_.max_occ : (uint32_t)o_.max_occ * 25u;
         diag_.clear();
         int skipped = 0;
         for (int sd = 0; sd < 2; ++sd) {
             const uint8_t* q = q_[m][sd].data();
-            int last = -1;
-            for (int o = 0;; o += o_.stride) {
-                if (o > L - K) o = L - K;
-                if (o == last) break;
-                last = o;
-                uint64_t code = 0;
-                bool ok = true;
-                for (int j = 0; j < K; ++j) {
-                    if (q[o + j] > 3) { ok = false; break; }
-                    code = (code << 2) | q[o + j];
-                }
-                if (ok) {
-                    auto add = [&](uint64_t c) {
-                        uint32_t lo, hi;
-                        X_.find(c, lo, hi);
-                        if (hi - lo > cap) { ++skipped; return; }
-                        for (uint32_t i = lo; i < hi; ++i) {
-                            const uint32_t g = X_.pos[i];
-                            if (g >= (uint32_t)o) diag_.push_back(((uint64_t)(g - o) << 1) | (uint64_t)sd);
-                        }
-                    };
-                    if (!mm1) add(code);
-                    else
-                        for (int j = 0; j < K; ++j) {          // every seed with exactly one substitution
+            // Rolling 2-bit k-mer computation across q[0..L)
+            uint64_t code = 0;
+            int run = 0;
+            int next_o = 0;
+            const int last_o = L - K;
+            for (int i = 0; i < L; ++i) {
+                const uint8_t c = q[i];
+                if (c < 4) { code = ((code << 2) | c) & kmask; ++run; }
+                else run = 0;
+                const int o = i + 1 - K;
+                if (o < 0) continue;
+                const bool want = (o == next_o) || (o == last_o);
+                if (o == next_o) next_o += step;
+                if (!want || run < K) continue;
+
+                auto push_pos = [&](uint32_t g) {
+                    if (!perm) {
+                        if (g >= (uint32_t)o) diag_.push_back(((uint64_t)(g - o) << 1) | (uint64_t)sd);
+                    } else {
+                        // In permissive mode, resolve transcript from the seed's true position g so st < 0 never
+                        // underflows into transcript t-1. Pack (tid:28, st_biased:28, sd:1) into uint64_t.
+                        const uint32_t t = X_.tid_of(g);
+                        const int64_t st = (int64_t)g - (int64_t)X_.tstart[t] - (int64_t)o;
+                        const uint64_t st_b = (uint64_t)(uint32_t)(st + (1 << 26)) & 0x0FFFFFFFull;
+                        diag_.push_back(((uint64_t)t << 29) | (st_b << 1) | (uint64_t)sd);
+                    }
+                };
+
+                if (!mm1) {
+                    uint32_t lo, hi;
+                    X_.find(code, lo, hi);
+                    if (hi - lo > cap) { ++skipped; continue; }
+                    for (uint32_t idx = lo; idx < hi; ++idx) push_pos(X_.pos[idx]);
+                } else {
+                    // 1.1.2 fast mm1:
+                    // (a) Single-bucket cache-line scan catches ALL 1-base substitutions in the low `low_bases` bases!
+                    X_.find_mm1_low(code, cap, push_pos);
+                    // (b) Only mutate the high `high_bases` prefix for the very first seed o==0 (plus any gap bases
+                    //     if low_bases < step on gigantic transcriptomes), avoiding 4,000+ redundant lookups per pair!
+                    if (o == 0) {
+                        for (int j = 0; j < high_bases; ++j) {
                             const int sh = 2 * (K - 1 - j);
                             const uint64_t cur = (code >> sh) & 3;
-                            for (uint64_t v = 0; v < 4; ++v)
-                                if (v != cur) add((code & ~(3ULL << sh)) | (v << sh));
+                            for (uint64_t v = 0; v < 4; ++v) {
+                                if (v == cur) continue;
+                                uint32_t lo, hi;
+                                X_.find((code & ~(3ULL << sh)) | (v << sh), lo, hi);
+                                if (hi - lo > cap) { ++skipped; continue; }
+                                for (uint32_t idx = lo; idx < hi; ++idx) push_pos(X_.pos[idx]);
+                            }
                         }
+                    }
                 }
-                if (o == L - K) break;
             }
         }
         if (!diag_.empty() || skipped == 0) break;
     }
     std::sort(diag_.begin(), diag_.end());
     diag_.erase(std::unique(diag_.begin(), diag_.end()), diag_.end());
-    for (uint64_t d : diag_) {
-        const int sd = (int)(d & 1);
-        const uint64_t g0 = d >> 1;
-        const uint32_t t = X_.tid_of(g0);
-        if (g0 + (uint64_t)L > X_.tstart[t + 1]) continue;       // runs off the transcript end
-        int mm, nm;
-        if (!verify(q_[m][sd].data(), L, g0, maxmm, mm, nm)) continue;
-        H.push_back({t, (int32_t)(g0 - X_.tstart[t]), (uint8_t)sd, (int16_t)mm, (int16_t)nm});
+
+    if (!perm) {
+        for (uint64_t d : diag_) {
+            const int sd = (int)(d & 1);
+            const uint64_t g0 = d >> 1;
+            const uint32_t t = X_.tid_of(g0);
+            if (g0 + (uint64_t)L > X_.tstart[t + 1]) continue;       // runs off the transcript end
+            int mm, nm;
+            if (!verify(q_[m][sd].data(), L, g0, maxmm, mm, nm)) continue;
+            H.push_back({t, (int32_t)(g0 - X_.tstart[t]), (uint8_t)sd, (int16_t)mm, (int16_t)nm, 0, (int16_t)L, (int16_t)L, 0, -1, 0});
+        }
+    } else {
+        std::string tmp_cig;
+        for (uint64_t d : diag_) {
+            const int sd = (int)(d & 1);
+            const int64_t st = (int64_t)((d >> 1) & 0x0FFFFFFFull) - (int64_t)(1 << 26);
+            const uint32_t t = (uint32_t)(d >> 29);
+            const int64_t tl = X_.lens[t];
+            const int q_lo = st < 0 ? (int)(-st) : 0;
+            const int q_hi = (int)std::min<int64_t>(L, tl - st);
+            const int ov = q_hi - q_lo;
+            if (ov < min_ov) continue;
+            const int r_st = (int)(st + q_lo);
+            const int maxmm_ov = (int)(o_.mm_frac * ov + 1e-9);
+            int mm = 0, nm = 0;
+            if (verify(q_[m][sd].data() + q_lo, ov, X_.tstart[t] + (uint64_t)r_st, maxmm_ov, mm, nm)) {
+                H.push_back({t, (int32_t)r_st, (uint8_t)sd, (int16_t)mm, (int16_t)nm,
+                             (int16_t)q_lo, (int16_t)ov, (int16_t)ov, (uint8_t)(ov < L ? 1 : 0), -1, 0});
+            } else if (!mm1 && o_.max_indel > 0) {
+                // Exact seed hit failed ungapped verify -> test small indel (+/- max_indel) on overlap
+                const int ravail = (int)std::min<int64_t>(tl - r_st, (int64_t)ov + o_.max_indel);
+                int b_nm = 0, r_span = 0;
+                // Try start shift 0 first; if indel occurred before the seed, shift r_st within [-W, +W]
+                bool ok = verify_banded(q_[m][sd].data() + q_lo, ov, X_.tstart[t] + (uint64_t)r_st, ravail, maxmm_ov, b_nm, r_span, tmp_cig);
+                int use_rst = r_st;
+                if (!ok) {
+                    const int W = std::min(o_.max_indel, 4);
+                    for (int sh = 1; sh <= W && !ok; ++sh) {
+                        for (int sgn : {-1, 1}) {
+                            const int rs2 = r_st + sgn * sh;
+                            if (rs2 < 0 || rs2 + std::max(1, ov - W) > tl) continue;
+                            const int rav2 = (int)std::min<int64_t>(tl - rs2, (int64_t)ov + W);
+                            if (verify_banded(q_[m][sd].data() + q_lo, ov, X_.tstart[t] + (uint64_t)rs2, rav2, maxmm_ov, b_nm, r_span, tmp_cig)) {
+                                ok = true;
+                                use_rst = rs2;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    const int32_t coff = (int32_t)cig_pool_.size();
+                    cig_pool_.append(tmp_cig);
+                    H.push_back({t, (int32_t)use_rst, (uint8_t)sd, (int16_t)b_nm, (int16_t)b_nm,
+                                 (int16_t)q_lo, (int16_t)ov, (int16_t)r_span, 2, coff, (uint16_t)tmp_cig.size()});
+                }
+            }
+        }
     }
+
     if (mm1 && H.size() > had) {
         std::sort(H.begin(), H.end(), [](const Hit& a, const Hit& b) {
-            return a.t != b.t ? a.t < b.t : a.st != b.st ? a.st < b.st : a.rev < b.rev;
+            return a.t != b.t ? a.t < b.t : a.st != b.st ? a.st < b.st : a.rev != b.rev ? a.rev < b.rev : a.nm < b.nm;
         });
         H.erase(std::unique(H.begin(), H.end(), [](const Hit& a, const Hit& b) { return a.t == b.t && a.st == b.st && a.rev == b.rev; }),
                 H.end());
@@ -306,14 +526,16 @@ void Mapper::rescue(int have, const Hit& a, int Lm, int maxmm, std::vector<Hit>&
     s1 = std::min(s1, tl - Lm);
     if (s1 < s0) return;
     const uint8_t* q = q_[other][sd].data();
+    const uint64_t tbase = X_.tstart[a.t];
     int best = 1 << 30;
     size_t first = add.size();
     for (long long s = s0; s <= s1; ++s) {
+        const int cur_lim = best == (1 << 30) ? maxmm : std::min(maxmm, best + o_.max_extra);
         int mm, nm;
-        if (!verify(q, Lm, X_.tstart[a.t] + (uint64_t)s, maxmm, mm, nm)) continue;
+        if (!verify(q, Lm, tbase + (uint64_t)s, cur_lim, mm, nm)) continue;
         if (nm > best + o_.max_extra) continue;
         best = std::min(best, nm);
-        add.push_back({a.t, (int32_t)s, (uint8_t)sd, (int16_t)mm, (int16_t)nm});
+        add.push_back({a.t, (int32_t)s, (uint8_t)sd, (int16_t)mm, (int16_t)nm, 0, (int16_t)Lm, (int16_t)Lm, 0, -1, 0});
     }
     // keep only those within best + max_extra
     size_t w = first;
@@ -321,47 +543,31 @@ void Mapper::rescue(int have, const Hit& a, int Lm, int maxmm, std::vector<Hit>&
     add.resize(w);
 }
 
-void Mapper::map_pair(std::string_view name, std::string_view r1, std::string_view r2, std::string& out, std::vector<uint32_t>& ls) {
-    encode(r1, 0);
-    encode(r2, 1);
-    const int L[2] = {(int)r1.size(), (int)r2.size()};
-    const int maxmm[2] = {(int)(o_.mm_frac * L[0] + 1e-9), (int)(o_.mm_frac * L[1] + 1e-9)};
-    for (int m = 0; m < 2; ++m) seeds(m, L[m], maxmm[m]);
-    finish(name, L, maxmm, out, ls, o_.rescue);
-}
-
-void Mapper::map_hits(std::string_view name, std::string_view r1, std::string_view r2,
-                      const std::vector<std::array<int64_t, 3>>* given, std::string& out, std::vector<uint32_t>& ls) {
-    encode(r1, 0);
-    encode(r2, 1);
-    const int L[2] = {(int)r1.size(), (int)r2.size()};
-    const int maxmm[2] = {(int)(o_.mm_frac * L[0] + 1e-9), (int)(o_.mm_frac * L[1] + 1e-9)};
-    for (int m = 0; m < 2; ++m) {
-        auto& H = h_[m];
-        H.clear();
-        for (auto& x : given[m]) {          // (transcript, 0-based start, reverse)
-            const uint32_t t = (uint32_t)x[0];
-            const int64_t s = x[1];
-            if (s < 0 || s + L[m] > X_.lens[t]) continue;
-            int mm, nm;
-            if (!verify(q_[m][x[2] ? 1 : 0].data(), L[m], X_.tstart[t] + (uint64_t)s, maxmm[m], mm, nm)) continue;
-            H.push_back({t, (int32_t)s, (uint8_t)(x[2] ? 1 : 0), (int16_t)mm, (int16_t)nm});
-        }
-        std::sort(H.begin(), H.end(), [](const Hit& a, const Hit& b) {
-            return a.t != b.t ? a.t < b.t : a.st != b.st ? a.st < b.st : a.rev < b.rev;
-        });
-        H.erase(std::unique(H.begin(), H.end(), [](const Hit& a, const Hit& b) { return a.t == b.t && a.st == b.st && a.rev == b.rev; }),
-                H.end());
+void Mapper::format_cigar(const Hit& h, int L, std::string& dst) const {
+    if (h.kind == 0) {
+        put_uint(dst, (unsigned)L);
+        dst.push_back('M');
+        return;
     }
-    finish(name, L, maxmm, out, ls, false);
+    const int s_left = h.q_lo;
+    const int s_right = L - (h.q_lo + h.q_len);
+    if (s_left > 0) { put_uint(dst, (unsigned)s_left); dst.push_back('S'); }
+    if (h.kind == 2 && h.cig_off >= 0) {
+        dst.append(cig_pool_.data() + h.cig_off, h.cig_len);
+    } else {
+        put_uint(dst, (unsigned)h.q_len);
+        dst.push_back('M');
+    }
+    if (s_right > 0) { put_uint(dst, (unsigned)s_right); dst.push_back('S'); }
 }
 
-void Mapper::finish(std::string_view name, const int* L, const int* maxmm, std::string& out, std::vector<uint32_t>& ls, bool resc) {
+void Mapper::solve_pair(const int* L, const int* maxmm, bool resc) {
     st_.pairs++;
     auto bytid = [](const Hit& a, const Hit& b) { return a.t != b.t ? a.t < b.t : a.st < b.st; };
     std::sort(h_[0].begin(), h_[0].end(), bytid);
     std::sort(h_[1].begin(), h_[1].end(), bytid);
     std::vector<PC>& pc = pc_;
+    const bool perm = o_.permissive;
     auto pairup = [&]() {
         pc.clear();
         const auto &A = h_[0], &B = h_[1];
@@ -373,19 +579,31 @@ void Mapper::finish(std::string_view name, const int* L, const int* maxmm, std::
             while (j0 < B.size() && B[j0].t < t) ++j0;
             size_t j2 = j0;
             while (j2 < B.size() && B[j2].t == t) ++j2;
-            PC best{t, 0, 0, 1 << 30, 0};
+            PC best{t, 0, 0, 1 << 30, 0, 0};
             for (size_t x = i; x < i2; ++x)
                 for (size_t y = j0; y < j2; ++y) {
                     const Hit &a = A[x], &bb = B[y];
                     if (a.rev == bb.rev) continue;
                     const Hit& f = a.rev ? bb : a;
                     const Hit& r = a.rev ? a : bb;
-                    const int Lf = a.rev ? L[1] : L[0], Lr = a.rev ? L[0] : L[1];
-                    if (f.st > r.st) continue;                                   // dovetail
-                    const int fr = std::max(f.st + Lf, r.st + Lr) - f.st;
-                    if (fr < o_.min_frag || fr > o_.max_frag) continue;
-                    const int nm = a.nm + bb.nm;
-                    if (nm < best.nm || (nm == best.nm && (fr < best.frag))) best = {t, (uint32_t)x, (uint32_t)y, nm, fr};
+                    if (!perm) {
+                        const int Lf = a.rev ? L[1] : L[0], Lr = a.rev ? L[0] : L[1];
+                        if (f.st > r.st) continue;                                   // dovetail
+                        const int fr = std::max(f.st + Lf, r.st + Lr) - f.st;
+                        if (fr < o_.min_frag || fr > o_.max_frag) continue;
+                        const int nm = a.nm + bb.nm;
+                        if (nm < best.nm || (nm == best.nm && (fr < best.frag))) best = {t, (uint32_t)x, (uint32_t)y, nm, fr, 0};
+                    } else {
+                        const int f_start = f.st - f.q_lo;
+                        const int r_start = r.st - r.q_lo;
+                        if (f_start > r_start) continue;
+                        const int f_end = f.st + f.r_len;
+                        const int r_end = r.st + r.r_len;
+                        const int fr = std::max(f_end, r_end) - std::min(f.st, r.st);
+                        if (fr < o_.min_frag || fr > o_.max_frag) continue;
+                        const int nm = a.nm + bb.nm;
+                        if (nm < best.nm || (nm == best.nm && (fr < best.frag))) best = {t, (uint32_t)x, (uint32_t)y, nm, fr, 0};
+                    }
                 }
             if (best.nm < (1 << 30)) pc.push_back(best);
             i = i2;
@@ -394,7 +612,7 @@ void Mapper::finish(std::string_view name, const int* L, const int* maxmm, std::
     pairup();
     int best = 1 << 30;
     for (auto& p : pc) best = std::min(best, p.nm);
-    // divergent fragment (no pair, or best pair at least half the mismatch budget): seeds with one substitution
+    // divergent fragment (no pair, or best pair at least half the mismatch budget): fast in-bucket 1-mm seeds
     if (resc && (pc.empty() || 2 * best >= maxmm[0] + maxmm[1])) {
         st_.reseeded++;
         for (int m = 0; m < 2; ++m) seeds(m, L[m], maxmm[m], true);
@@ -408,53 +626,122 @@ void Mapper::finish(std::string_view name, const int* L, const int* maxmm, std::
         // mate rescue: a transcript where one mate aligns but no concordant pair was found can still hold a candidate
         // if that mate alone is within best pair + max_extra; scan its fragment window for the other mate
         const int lim = pc.empty() ? (1 << 30) : best + o_.max_extra;
-        struct An { int nm, m; size_t i; };
-        std::vector<An> an;
+        an_.clear();
         for (int m = 0; m < 2; ++m)
             for (size_t i = 0; i < h_[m].size(); ++i) {
                 const Hit& h = h_[m][i];
                 if (h.nm > lim) continue;
                 bool paired = false;
                 for (auto& p : pc) if (p.t == h.t) { paired = true; break; }
-                if (!paired) an.push_back({h.nm, m, i});
+                if (!paired) an_.push_back({h.nm, m, i});
             }
-        if (!an.empty()) {
-            std::sort(an.begin(), an.end(), [](const An& x, const An& y) { return x.nm != y.nm ? x.nm < y.nm : x.m != y.m ? x.m < y.m : x.i < y.i; });
-            if (an.size() > 64) an.resize(64);
-            std::vector<Hit> add[2];
-            for (auto& x : an) {
-                const Hit h = h_[x.m][x.i];
-                const int room = lim == (1 << 30) ? maxmm[1 - x.m] : std::min(maxmm[1 - x.m], lim);
-                (void)room;
-                rescue(x.m, h, L[1 - x.m], maxmm[1 - x.m], add[1 - x.m]);
+        if (!an_.empty()) {
+            std::sort(an_.begin(), an_.end(), [](const An& x, const An& y) { return x.nm != y.nm ? x.nm < y.nm : x.m != y.m ? x.m < y.m : x.i < y.i; });
+            if (an_.size() > 64) an_.resize(64);
+            add_[0].clear();
+            add_[1].clear();
+            for (auto& x : an_) {
+                const Hit& h = h_[x.m][x.i];
+                const int other = 1 - x.m;
+                // 1.1.2: enforce exact pair NM budget `lim - h.nm` (previously ignored!) for zero-loss early abort
+                const int room = lim == (1 << 30) ? maxmm[other] : std::min(maxmm[other], lim - h.nm);
+                if (room < 0) continue;
+                rescue(x.m, h, L[other], room, add_[other]);
             }
-            for (int m = 0; m < 2; ++m) {
-                h_[m].insert(h_[m].end(), add[m].begin(), add[m].end());
-                std::sort(h_[m].begin(), h_[m].end(), [](const Hit& a, const Hit& b) {
-                    return a.t != b.t ? a.t < b.t : a.st != b.st ? a.st < b.st : a.rev < b.rev;
-                });
-                h_[m].erase(std::unique(h_[m].begin(), h_[m].end(), [](const Hit& a, const Hit& b) {
-                    return a.t == b.t && a.st == b.st && a.rev == b.rev; }), h_[m].end());
+            bool any_add = !add_[0].empty() || !add_[1].empty();
+            if (any_add) {
+                for (int m = 0; m < 2; ++m) {
+                    if (add_[m].empty()) continue;
+                    h_[m].insert(h_[m].end(), add_[m].begin(), add_[m].end());
+                    std::sort(h_[m].begin(), h_[m].end(), [](const Hit& a, const Hit& b) {
+                        return a.t != b.t ? a.t < b.t : a.st != b.st ? a.st < b.st : a.rev != b.rev ? a.rev < b.rev : a.nm < b.nm;
+                    });
+                    h_[m].erase(std::unique(h_[m].begin(), h_[m].end(), [](const Hit& a, const Hit& b) {
+                        return a.t == b.t && a.st == b.st && a.rev == b.rev; }), h_[m].end());
+                }
+                size_t before = pc.size();
+                pairup();
+                if (pc.size() > before) st_.rescued++;
+                best = 1 << 30;
+                for (auto& p : pc) best = std::min(best, p.nm);
             }
-            size_t before = pc.size();
-            pairup();
-            if (pc.size() > before) st_.rescued++;
-            best = 1 << 30;
-            for (auto& p : pc) best = std::min(best, p.nm);
         }
     }
+
+    // 1.1.2 (lqmapall): Missing-UTR boundary mate rescue.
+    // Fires ONLY when no full concordant pair was found on ANY transcript, and a cleanly-aligned mate sits near a
+    // transcript end where its FR partner naturally projects off the 5' or 3' end of the CDS/truncated transcript.
+    if (perm && pc.empty()) {
+        int bbest = 1 << 30;
+        for (int m = 0; m < 2; ++m) {
+            for (size_t i = 0; i < h_[m].size(); ++i) {
+                const Hit& h = h_[m][i];
+                const long long tl = X_.lens[h.t];
+                const bool near_end = (!h.rev && (long long)h.st + o_.max_frag > tl) ||
+                                      (h.rev && (long long)h.st + h.r_len < o_.max_frag);
+                if (!near_end) continue;
+                if (h.nm < bbest) bbest = h.nm;
+                // One best boundary hit per transcript
+                bool found = false;
+                for (auto& p : pc) {
+                    if (p.t == h.t) {
+                        found = true;
+                        if (h.nm < p.nm) {
+                            p.nm = h.nm;
+                            p.i0 = m == 0 ? (uint32_t)i : 0u;
+                            p.i1 = m == 1 ? (uint32_t)i : 0u;
+                            p.single_m = (uint8_t)(m + 1);
+                        }
+                        break;
+                    }
+                }
+                if (!found) {
+                    pc.push_back({h.t, m == 0 ? (uint32_t)i : 0u, m == 1 ? (uint32_t)i : 0u, h.nm, 0, (uint8_t)(m + 1)});
+                }
+            }
+        }
+        if (!pc.empty()) {
+            best = bbest;
+            st_.boundary++;
+        }
+    }
+
     // keep candidates within best + max_extra, best first (then transcript order)
     size_t w = 0;
     for (auto& p : pc) if (p.nm <= best + o_.max_extra) pc[w++] = p;
     pc.resize(w);
     std::sort(pc.begin(), pc.end(), [](const PC& a, const PC& b) { return a.nm != b.nm ? a.nm < b.nm : a.t < b.t; });
     if ((int)pc.size() > o_.max_cand) pc.resize(o_.max_cand);
+
+    if (pc.empty()) {
+        st_.conc0++;
+    } else {
+        (pc.size() == 1 ? st_.conc1 : st_.concm)++;
+        st_.cands += (long long)pc.size();
+        if (perm) {
+            bool has_sc = false, has_in = false;
+            for (const auto& p : pc) {
+                if (p.single_m != 2) {
+                    if (h_[0][p.i0].kind == 1) has_sc = true;
+                    else if (h_[0][p.i0].kind == 2) has_in = true;
+                }
+                if (p.single_m != 1) {
+                    if (h_[1][p.i1].kind == 1) has_sc = true;
+                    else if (h_[1][p.i1].kind == 2) has_in = true;
+                }
+            }
+            if (has_sc) st_.softclip++;
+            if (has_in) st_.indel++;
+        }
+    }
+}
+
+void Mapper::emit_sam(std::string_view name, const int* L, std::string& out, std::vector<uint32_t>& ls) {
     auto seqstr = [&](int m, int sd) {
         const auto& q = q_[m][sd];
         for (uint8_t c : q) out.push_back(DEC[c]);
     };
-    if (pc.empty()) {
-        st_.conc0++;
+    if (pc_.empty()) {
         for (int m = 0; m < 2; ++m) {
             ls.push_back((uint32_t)out.size());
             out.append(name);
@@ -464,23 +751,48 @@ void Mapper::finish(std::string_view name, const int* L, const int* maxmm, std::
         }
         return;
     }
-    (pc.size() == 1 ? st_.conc1 : st_.concm)++;
-    st_.cands += (long long)pc.size();
-    for (size_t j = 0; j < pc.size(); ++j) {
-        const Hit* hh[2] = {&h_[0][pc[j].i0], &h_[1][pc[j].i1]};
+    for (size_t j = 0; j < pc_.size(); ++j) {
+        const PC& p = pc_[j];
+        if (p.single_m != 0) {
+            const int mapped_m = p.single_m - 1;
+            const Hit& h = h_[mapped_m][mapped_m == 0 ? p.i0 : p.i1];
+            const int flag_m = 1 | 8 | (h.rev ? 16 : 0) | (mapped_m == 0 ? 64 : 128) | (j ? 256 : 0);
+            ls.push_back((uint32_t)out.size());
+            out.append(name);
+            out.push_back('\t'); put_uint(out, (unsigned)flag_m);
+            out.push_back('\t'); out.append(X_.names[h.t]);
+            out.push_back('\t'); put_uint(out, (unsigned long long)h.st + 1);
+            out.append("\t255\t"); format_cigar(h, L[mapped_m], out);
+            out.append("\t=\t"); put_uint(out, (unsigned long long)h.st + 1);
+            out.append("\t0\t"); seqstr(mapped_m, h.rev);
+            out.append("\t*\tNM:i:"); put_uint(out, (unsigned)h.nm);
+            out.push_back('\n');
+            if (j == 0) {
+                const int unm = 1 - mapped_m;
+                const int flag_u = 1 | 4 | (h.rev ? 32 : 0) | (unm == 0 ? 64 : 128);
+                ls.push_back((uint32_t)out.size());
+                out.append(name);
+                out.push_back('\t'); put_uint(out, (unsigned)flag_u);
+                out.append("\t*\t0\t0\t*\t*\t0\t0\t");
+                seqstr(unm, 0);
+                out.append("\t*\tYT:Z:UP\n");
+            }
+            continue;
+        }
+        const Hit* hh[2] = {&h_[0][p.i0], &h_[1][p.i1]};
         const int left = std::min(hh[0]->st, hh[1]->st);
         for (int m = 0; m < 2; ++m) {
             const Hit& h = *hh[m];
             const Hit& o = *hh[1 - m];
             int flag = 1 | 2 | (h.rev ? 16 : 0) | (o.rev ? 32 : 0) | (m == 0 ? 64 : 128) | (j ? 256 : 0);
-            long long tlen = pc[j].frag;
+            long long tlen = p.frag;
             if (!(h.st == left && (o.st != left || m == 0))) tlen = -tlen;
             ls.push_back((uint32_t)out.size());
             out.append(name);
             out.push_back('\t'); put_uint(out, (unsigned)flag);
             out.push_back('\t'); out.append(X_.names[h.t]);
             out.push_back('\t'); put_uint(out, (unsigned long long)h.st + 1);
-            out.append("\t255\t"); put_uint(out, (unsigned)L[m]); out.push_back('M');
+            out.append("\t255\t"); format_cigar(h, L[m], out);
             out.append("\t=\t"); put_uint(out, (unsigned long long)o.st + 1);
             out.push_back('\t'); put_int(out, tlen);
             out.push_back('\t'); seqstr(m, h.rev);
@@ -488,6 +800,156 @@ void Mapper::finish(std::string_view name, const int* L, const int* maxmm, std::
             out.push_back('\n');
         }
     }
+}
+
+void Mapper::emit_direct(uint32_t qn_off, uint32_t qn_len, uint32_t r1_off, uint32_t r2_off, const int* L, ScanBatch& b) {
+    const uint32_t roff_m[2] = {r1_off, r2_off};
+    auto append_seq = [&](int m, int rev, uint32_t& soff, uint8_t& in_raw) {
+        if (!rev) {
+            // Forward strand: normalize uppercase in seqbuf ONLY if needed? Actually q_[m][0] is already ACGTN-decoded;
+            // wait: raw FASTQ may contain lowercase bases, whereas SAM emit_sam upper-cased via DEC[q].
+            // Write upper-cased DEC[q] into seqbuf only if lowercase/RC, or always emit from q_[m][rev] (fast memcpy/loop).
+            soff = (uint32_t)b.seqbuf.size();
+            const auto& q = q_[m][0];
+            b.seqbuf.resize(soff + q.size());
+            char* dst = b.seqbuf.data() + soff;
+            for (size_t i = 0; i < q.size(); ++i) dst[i] = DEC[q[i]];
+            in_raw = 0;
+            (void)roff_m;
+        } else {
+            soff = (uint32_t)b.seqbuf.size();
+            const auto& q = q_[m][1];
+            b.seqbuf.resize(soff + q.size());
+            char* dst = b.seqbuf.data() + soff;
+            for (size_t i = 0; i < q.size(); ++i) dst[i] = DEC[q[i]];
+            in_raw = 0;
+        }
+    };
+    if (pc_.empty()) {
+        for (int m = 0; m < 2; ++m) {
+            DirectRec dr;
+            dr.qn_off = qn_off; dr.qn_len = qn_len;
+            dr.rid = NOCL;
+            dr.flag = (m == 0) ? 77 : 141;
+            dr.seq_off = roff_m[m]; dr.seq_len = (uint32_t)L[m]; dr.seq_in_raw = 1;
+            b.drecs.push_back(dr);
+        }
+        return;
+    }
+    // Cache the forward/RC sequence offsets for this read pair (at most 4 strings total, reused across all candidates!)
+    uint32_t cached_soff[2][2] = {{UINT32_MAX, UINT32_MAX}, {UINT32_MAX, UINT32_MAX}};
+    uint8_t cached_inraw[2][2] = {{0, 0}, {0, 0}};
+    auto get_seq = [&](int m, int rev, uint32_t& soff, uint8_t& in_raw) {
+        if (cached_soff[m][rev] == UINT32_MAX) append_seq(m, rev, cached_soff[m][rev], cached_inraw[m][rev]);
+        soff = cached_soff[m][rev];
+        in_raw = cached_inraw[m][rev];
+    };
+    auto push_cig = [&](const Hit& h, int Lm, uint32_t& coff, uint32_t& clen) {
+        coff = (uint32_t)b.cigbuf.size();
+        format_cigar(h, Lm, b.cigbuf);
+        clen = (uint32_t)b.cigbuf.size() - coff;
+    };
+
+    for (size_t j = 0; j < pc_.size(); ++j) {
+        const PC& p = pc_[j];
+        if (p.single_m != 0) {
+            const int mapped_m = p.single_m - 1;
+            const Hit& h = h_[mapped_m][mapped_m == 0 ? p.i0 : p.i1];
+            DirectRec dr;
+            dr.qn_off = qn_off; dr.qn_len = qn_len;
+            dr.rid = h.t;
+            dr.flag = 1 | 8 | (h.rev ? 16 : 0) | (mapped_m == 0 ? 64 : 128) | (j ? 256 : 0);
+            dr.pos = h.st + 1;
+            dr.pnext = h.st + 1;
+            dr.tl = 0;
+            dr.nm = h.nm;
+            dr.seq_len = (uint32_t)L[mapped_m];
+            get_seq(mapped_m, h.rev, dr.seq_off, dr.seq_in_raw);
+            push_cig(h, L[mapped_m], dr.cig_off, dr.cig_len);
+            b.drecs.push_back(dr);
+            if (j == 0) {
+                const int unm = 1 - mapped_m;
+                DirectRec du;
+                du.qn_off = qn_off; du.qn_len = qn_len;
+                du.rid = NOCL;
+                du.flag = 1 | 4 | (h.rev ? 32 : 0) | (unm == 0 ? 64 : 128);
+                du.seq_len = (uint32_t)L[unm];
+                get_seq(unm, 0, du.seq_off, du.seq_in_raw);
+                b.drecs.push_back(du);
+            }
+            continue;
+        }
+        const Hit* hh[2] = {&h_[0][p.i0], &h_[1][p.i1]};
+        for (int m = 0; m < 2; ++m) {
+            const Hit& h = *hh[m];
+            const Hit& o = *hh[1 - m];
+            DirectRec dr;
+            dr.qn_off = qn_off; dr.qn_len = qn_len;
+            dr.rid = h.t;
+            dr.flag = 1 | 2 | (h.rev ? 16 : 0) | (o.rev ? 32 : 0) | (m == 0 ? 64 : 128) | (j ? 256 : 0);
+            dr.pos = h.st + 1;
+            dr.pnext = o.st + 1;
+            dr.tl = p.frag;
+            dr.nm = h.nm;
+            dr.seq_len = (uint32_t)L[m];
+            get_seq(m, h.rev, dr.seq_off, dr.seq_in_raw);
+            push_cig(h, L[m], dr.cig_off, dr.cig_len);
+            b.drecs.push_back(dr);
+        }
+    }
+}
+
+void Mapper::map_pair(std::string_view name, std::string_view r1, std::string_view r2, std::string& out, std::vector<uint32_t>& ls) {
+    cig_pool_.clear();
+    encode(r1, 0);
+    encode(r2, 1);
+    const int L[2] = {(int)r1.size(), (int)r2.size()};
+    const int maxmm[2] = {(int)(o_.mm_frac * L[0] + 1e-9), (int)(o_.mm_frac * L[1] + 1e-9)};
+    for (int m = 0; m < 2; ++m) seeds(m, L[m], maxmm[m]);
+    solve_pair(L, maxmm, o_.rescue);
+    emit_sam(name, L, out, ls);
+}
+
+void Mapper::map_pair_direct(uint32_t qn_off, uint32_t qn_len,
+                             uint32_t r1_off, std::string_view r1,
+                             uint32_t r2_off, std::string_view r2,
+                             ScanBatch& b) {
+    cig_pool_.clear();
+    encode(r1, 0);
+    encode(r2, 1);
+    const int L[2] = {(int)r1.size(), (int)r2.size()};
+    const int maxmm[2] = {(int)(o_.mm_frac * L[0] + 1e-9), (int)(o_.mm_frac * L[1] + 1e-9)};
+    for (int m = 0; m < 2; ++m) seeds(m, L[m], maxmm[m]);
+    solve_pair(L, maxmm, o_.rescue);
+    emit_direct(qn_off, qn_len, r1_off, r2_off, L, b);
+}
+
+void Mapper::map_hits(std::string_view name, std::string_view r1, std::string_view r2,
+                      const std::vector<std::array<int64_t, 3>>* given, std::string& out, std::vector<uint32_t>& ls) {
+    cig_pool_.clear();
+    encode(r1, 0);
+    encode(r2, 1);
+    const int L[2] = {(int)r1.size(), (int)r2.size()};
+    const int maxmm[2] = {(int)(o_.mm_frac * L[0] + 1e-9), (int)(o_.mm_frac * L[1] + 1e-9)};
+    for (int m = 0; m < 2; ++m) {
+        auto& H = h_[m];
+        H.clear();
+        for (auto& x : given[m]) {          // (transcript, 0-based start, reverse)
+            const uint32_t t = (uint32_t)x[0];
+            const int64_t s = x[1];
+            if (s < 0 || s + L[m] > X_.lens[t]) continue;
+            int mm, nm;
+            if (!verify(q_[m][x[2] ? 1 : 0].data(), L[m], X_.tstart[t] + (uint64_t)s, maxmm[m], mm, nm)) continue;
+            H.push_back({t, (int32_t)s, (uint8_t)(x[2] ? 1 : 0), (int16_t)mm, (int16_t)nm, 0, (int16_t)L[m], (int16_t)L[m], 0, -1, 0});
+        }
+        std::sort(H.begin(), H.end(), [](const Hit& a, const Hit& b) {
+            return a.t != b.t ? a.t < b.t : a.st != b.st ? a.st < b.st : a.rev < b.rev;
+        });
+        H.erase(std::unique(H.begin(), H.end(), [](const Hit& a, const Hit& b) { return a.t == b.t && a.st == b.st && a.rev == b.rev; }),
+                H.end());
+    }
+    solve_pair(L, maxmm, false);
+    emit_sam(name, L, out, ls);
 }
 
 // ================================================================== FASTQ pairs -> batches
@@ -624,13 +1086,42 @@ void map_batch(Mapper& mp, ScanBatch& b) {
     std::string().swap(b.raw);
 }
 
+void map_batch_direct(Mapper& mp, ScanBatch& b) {
+    b.drecs.clear(); b.rfs.clear(); b.seqbuf.clear(); b.cigbuf.clear();
+    const size_t n = b.roff.empty() ? 0 : b.roff.size() - 1;
+    b.drecs.reserve(n * 4);
+    b.rfs.reserve(n + 1);
+    b.seqbuf.reserve(n * 320);
+    b.cigbuf.reserve(n * 24);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t base = b.roff[i];
+        const char* p = b.raw.data() + base;
+        std::string_view nm(p);
+        const uint32_t r1_off = base + (uint32_t)nm.size() + 1u;
+        std::string_view s1(b.raw.data() + r1_off);
+        const uint32_t r2_off = r1_off + (uint32_t)s1.size() + 1u;
+        std::string_view s2(b.raw.data() + r2_off);
+        b.rfs.push_back((uint32_t)b.drecs.size());
+        mp.map_pair_direct(base, (uint32_t)nm.size(), r1_off, s1, r2_off, s2, b);
+    }
+    b.rfs.push_back((uint32_t)b.drecs.size());
+    // Note: keep b.raw alive until scan_batches finishes this batch (qname & unmapped seq reference b.raw)
+}
+
 void log_map_stats(const MapStats& s, const char* who) {
     const long long n = s.pairs.load(), c0 = s.conc0.load(), c1 = s.conc1.load(), cm = s.concm.load();
     auto pc = [&](long long x) { return n ? 100.0 * (double)x / (double)n : 0.0; };
+    std::string extra;
+    const long long sc = s.softclip.load(), ind = s.indel.load(), bnd = s.boundary.load();
+    if (sc || ind || bnd) {
+        extra = sfmt(" | lqmapall extras: overhang-clipped %s, indel %s, boundary-rescued %s",
+                     commas(sc).c_str(), commas(ind).c_str(), commas(bnd).c_str());
+    }
     logm(sfmt("[INFO] %s: %s pairs; concordant 0 times %s (%.2f%%), exactly 1 time %s (%.2f%%), >1 times %s (%.2f%%); "
-              "overall %.2f%%; %.2f candidates per aligned pair; re-seeded %s, rescued %s", who, commas(n).c_str(), commas(c0).c_str(), pc(c0),
+              "overall %.2f%%; %.2f candidates per aligned pair; re-seeded %s, rescued %s%s", who, commas(n).c_str(), commas(c0).c_str(), pc(c0),
               commas(c1).c_str(), pc(c1), commas(cm).c_str(), pc(cm), pc(c1 + cm),
-              (c1 + cm) ? (double)s.cands.load() / (double)(c1 + cm) : 0.0, commas(s.reseeded.load()).c_str(), commas(s.rescued.load()).c_str()));
+              (c1 + cm) ? (double)s.cands.load() / (double)(c1 + cm) : 0.0, commas(s.reseeded.load()).c_str(), commas(s.rescued.load()).c_str(),
+              extra.c_str()));
 }
 
 MapOpts map_opts_from(const Opts& a) {
@@ -642,6 +1133,7 @@ MapOpts map_opts_from(const Opts& a) {
     m.max_frag = a.map_max_frag;
     m.mm_frac = a.map_mm_frac;
     m.rescue = !a.map_no_rescue;
+    m.permissive = is_lqmap_all(a.aligner);
     return m;
 }
 
@@ -721,11 +1213,11 @@ void sa_batch(Mapper& mp, const std::unordered_map<std::string, uint32_t>& name2
 // ================================================================== lqcore map: SAM to stdout (inspection, tests)
 int map_main(int argc, char** argv) {
     Opts a = parse_opts(argc, argv, [] {
-        std::fprintf(stderr, "usage: lqcore map --fasta TX.fa --r1 R1 --r2 R2 [--threads N] [--map-k 21] [--map-stride 8]\n"
-                             "        [--map-max-extra 3] [--map-max-occ 4000] [--map-max-frag 1000] [--map-mm-frac 0.1]\n"
-                             "        [--map-no-rescue] [--map-cache FILE] > out.sam\n");
+        std::fprintf(stderr, "usage: lq map --fasta TX.fa --r1 R1 --r2 R2 [--aligner lqmapper|lqmap|lqmapall] [--threads N]\n"
+                             "        [--map-k 21] [--map-stride 8] [--map-max-extra 3] [--map-max-occ 4000]\n"
+                             "        [--map-max-frag 1000] [--map-mm-frac 0.1] [--map-no-rescue] [--map-cache FILE] > out.sam\n");
     });
-    a.aligner = "lqmap";
+    if (!is_builtin_lqmap(a.aligner)) a.aligner = "lqmapper";
     if (a.r1.empty() || a.r2.empty()) die("--r1 and --r2 are required");
     // SAM goes to the original stdout, log lines (logm prints to stdout) to stderr
     int samfd = dup(1);
@@ -746,7 +1238,7 @@ int map_main(int argc, char** argv) {
     setvbuf(so, obuf.data(), _IOFBF, obuf.size());
     std::fprintf(so, "@HD\tVN:1.0\tSO:unsorted\n");
     for (size_t i = 0; i < X.names.size(); ++i) std::fprintf(so, "@SQ\tSN:%s\tLN:%lld\n", X.names[i].c_str(), X.lens[i]);
-    std::fprintf(so, "@PG\tID:lqmap\tPN:lqcore map\n");
+    std::fprintf(so, "@PG\tID:%s\tPN:lq map\n", a.aligner.c_str());
     std::vector<std::unique_ptr<ScanBatch>> pend;
     auto flush = [&]() {
         const int n = (int)pend.size();
@@ -768,7 +1260,7 @@ int map_main(int argc, char** argv) {
     });
     flush();
     if (fclose(so) != 0) die("error writing SAM");
-    log_map_stats(st, "lqmap");
+    log_map_stats(st, a.aligner.c_str());
     return 0;
 }
 
