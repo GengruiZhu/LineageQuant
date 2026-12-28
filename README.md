@@ -2,7 +2,7 @@
 
 **Haplotype-resolved expression quantification for polyploid genomes**
 
-[![Version 1.1.2](https://img.shields.io/badge/version-1.1.2-orange)](CHANGELOG.md)
+[![Version 1.1.3](https://img.shields.io/badge/version-1.1.3-orange)](CHANGELOG.md)
 [![License: Non-Commercial Research](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B17-one%20executable-blue)](docs/ENGINE.md)
 
@@ -17,7 +17,7 @@ quantification and lineage-specific k-mer marker construction into a single
 **auto-routing** program: you declare the ploidy type and supply whatever inputs
 you have, and the pipeline runs the matching steps.
 
-> **LineageQuant 1.1.2 is a single C++17 executable** (`lq`, long name `lineagequant`; no Python, no pip).
+> **LineageQuant 1.1.3 is a single C++17 executable** (`lq`, long name `lineagequant`; no Python, no pip).
 > With `LQ_COMPAT_100=1`, every step reproduces LineageQuant 1.0.0 byte for byte (`tests/run_all.sh`).
 > The quantification writes compact binary per-sample results (`.lqres`, `.lqb`); the 1.0.0 text files are
 > exported automatically after each sample outside the timed quantification (`--no-text`: binary only), and
@@ -26,7 +26,9 @@ you have, and the pipeline runs the matching steps.
 > SQUAREM default EM, `--lineage-rescue`, `--unassembled-copies`, `--calibrate-lineage` (1.1.1);
 > dual built-in aligners (`--aligner lqmapper` strict / `lqmapall` permissive), native C++ population SNP
 > caller & database builder (`lq snpdb-pop`, default `--mode cds` + whole-genome `--mode genome`),
-> `snpdb-vcf` minus-strand complementation, directional `--snp-clean`, and cross-lineage tie immunity (1.1.2).
+> `snpdb-vcf` minus-strand complementation, directional `--snp-clean`, and cross-lineage tie immunity (1.1.2);
+> core-level runtime-dispatched AVX2/SSE4.2 SIMD, two-stage software prefetching, zero-allocation marker/FASTQ
+> hot paths, and async parallel `lq snpdb-pop` engine with 100% bit-exact parity (1.1.3).
 > See [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -188,7 +190,7 @@ conda activate lineagequant
 bash build.sh                            # seconds; GCC >= 7 (or clang >= 6) and zlib
 export PATH=$PWD/bin:$PATH
 
-lq version                     # lq 1.1.2
+lq version                     # lq 1.1.3
 lq run --help
 ```
 
@@ -204,9 +206,9 @@ with kernel ≥ 3.2 and a CPU with SSE4.2/POPCNT, i.e. any x86-64 server CPU sin
 still come from `environment.yml` or your own installation.
 
 ```bash
-tar xzf lq-1.1.2-linux-x86_64-static.tar.gz       # lq, lineagequant, lqcore (hard links of one file), LICENSE, CHANGELOG.md
-export PATH=$PWD/lq-1.1.2-linux-x86_64-static:$PATH
-lq version                                         # lq 1.1.2
+tar xzf lq-1.1.3-linux-x86_64-static.tar.gz       # lq, lineagequant, lqcore (hard links of one file), LICENSE, CHANGELOG.md
+export PATH=$PWD/lq-1.1.3-linux-x86_64-static:$PATH
+lq version                                         # lq 1.1.3
 ```
 
 `lq` is the command; `lineagequant` is the same with the long name. `lqcore` is the same program under the engine

@@ -1092,16 +1092,75 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
         }
     }
 
+    const bool use_cc_em = (a.em_accel != "none" && !a.compat100 && !getenv("LQ_GLOBAL_EM") && C > 0);
+
     // ---- target -> entries (increasing entry order)
     std::vector<uint64_t> toff(T + 1, 0);
     for (uint64_t e = 0; e < E; ++e) toff[I[e] + 1]++;
     for (uint32_t t = 0; t < T; ++t) toff[t + 1] += toff[t];
     const std::vector<size_t> tcut = balanced_cuts(T, P, [&](size_t t) { return toff[t] + t; });
-    RawVec<uint32_t> tent(E);
-    par_blocks(tcut, [&](int, size_t t0, size_t t1) { for (uint64_t k = toff[t0]; k < toff[t1]; ++k) tent[k] = 0; });
-    {
+    RawVec<uint32_t> tent(use_cc_em ? 0 : E);
+    if (!use_cc_em) {
+        par_blocks(tcut, [&](int, size_t t0, size_t t1) { for (uint64_t k = toff[t0]; k < toff[t1]; ++k) tent[k] = 0; });
         std::vector<uint64_t> fill(toff.begin(), toff.end() - 1);
         for (uint64_t e = 0; e < E; ++e) tent[fill[I[e]]++] = (uint32_t)e;
+    }
+
+    // ---- 1.1.3: Connected-component decomposition for SQUAREM EM
+    // Disconnected equivalence-class components are mathematically 100% independent in EM:
+    // solving each component independently keeps working sets in L1/L2 cache, lets simple clusters
+    // converge in 50-100 steps without waiting on a few slow components, and eliminates global barriers.
+    // Deterministic across thread counts (-t 1 == -t N).
+    struct EmComp {
+        std::vector<uint32_t> tlist;
+        std::vector<uint32_t> clist;
+        uint64_t nE = 0;
+    };
+    std::vector<EmComp> cc_comps;
+    if (use_cc_em) {
+        std::vector<uint32_t> par(T);
+        for (uint32_t t = 0; t < T; ++t) par[t] = t;
+        auto dsu_find = [&](uint32_t x) {
+            uint32_t r = x;
+            while (par[r] != r) r = par[r];
+            while (par[x] != r) { uint32_t nx = par[x]; par[x] = r; x = nx; }
+            return r;
+        };
+        for (size_t c = 0; c < C; ++c) {
+            const uint64_t b = coff[c], e2 = coff[c + 1];
+            if (b >= e2) continue;
+            uint32_t r0 = dsu_find(I[b]);
+            for (uint64_t e = b + 1; e < e2; ++e) {
+                uint32_t r1 = dsu_find(I[e]);
+                if (r1 != r0) {
+                    if (r1 < r0) std::swap(r0, r1);
+                    par[r1] = r0;
+                }
+            }
+        }
+        std::vector<uint32_t> root2cid(T, NOCL);
+        uint32_t ncomp = 0;
+        for (uint32_t t = 0; t < T; ++t) {
+            if (toff[t] == toff[t + 1]) continue;   // trivial target (0 classes)
+            uint32_t r = dsu_find(t);
+            if (root2cid[r] == NOCL) root2cid[r] = ncomp++;
+        }
+        cc_comps.resize(ncomp);
+        for (uint32_t t = 0; t < T; ++t) {
+            if (toff[t] == toff[t + 1]) continue;
+            cc_comps[root2cid[dsu_find(t)]].tlist.push_back(t);
+        }
+        for (size_t c = 0; c < C; ++c) {
+            const uint64_t b = coff[c], e2 = coff[c + 1];
+            if (b >= e2) continue;
+            auto& cp = cc_comps[root2cid[dsu_find(I[b])]];
+            cp.clist.push_back((uint32_t)c);
+            cp.nE += (e2 - b);
+        }
+        std::sort(cc_comps.begin(), cc_comps.end(), [](const EmComp& x, const EmComp& y) {
+            if (x.nE != y.nE) return x.nE > y.nE;
+            return x.tlist[0] < y.tlist[0];
+        });
     }
 
     // ---- one EM step: phase A per class (E-step weights), phase B per target in entry order (M-step).
@@ -1277,6 +1336,356 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
             if (it >= a.min_iter && rel < a.tol) break;
         }
         if (it > a.max_iter) it = a.max_iter;
+    } else if (use_cc_em) {
+        // 1.1.3: Connected-component independent SQUAREM EM (Varadhan & Roland 2008, scheme 3).
+        // Small/medium components (nC <= 50,000) run fused single-pass E+M inside L1/L2 cache with
+        // zero synchronization barriers; any giant component (nC > 50,000) runs parallel across all P threads.
+        const bool logsp = getenv("LQ_SQUAREM_LOG") != nullptr;
+        auto tr = [&](double x) { return logsp ? std::log(x) : x; };
+        const double stepmax0 = 1.0, mstep = 4.0;
+        const double giant_tol = a.tol;
+        const double norm_tol  = std::min(a.tol, 1e-4);
+
+        // Trivial targets (0 classes): exact closed-form in 0 iterations
+        for (uint32_t t = 0; t < T; ++t) {
+            if (toff[t] < toff[t + 1]) continue;
+            counts[t] = single[t];
+            double nw = single[t] + prior[t];
+            alpha[t] = nw;
+            anew[t] = nw;
+            big[t] = (nw > 1.0) ? 1 : 0;
+        }
+
+        const size_t NCOMP = cc_comps.size();
+        const size_t GIANT_THRESH = 50000;
+        size_t n_giant = 0;
+        while (n_giant < NCOMP && cc_comps[n_giant].clist.size() > GIANT_THRESH) ++n_giant;
+
+        std::vector<int> comp_fe(NCOMP, 0);
+        std::vector<double> comp_rel(NCOMP, 0.0);
+        std::vector<long long> comp_cyc(NCOMP, 0), comp_acc(NCOMP, 0);
+        const double t_g0 = wall();
+        int max_giant_fe = 0;
+
+        // (A) Solve giant components (if any) using all P threads in parallel
+        std::vector<uint32_t> g2l(T, NOCL);
+        for (size_t ci = 0; ci < n_giant; ++ci) {
+            const auto& cp = cc_comps[ci];
+            const size_t nT = cp.tlist.size(), nC = cp.clist.size();
+            const uint64_t nE = cp.nE;
+            for (size_t lt = 0; lt < nT; ++lt) g2l[cp.tlist[lt]] = (uint32_t)lt;
+
+            std::vector<uint64_t> lcoff(nC + 1, 0);
+            for (size_t lc = 0; lc < nC; ++lc) {
+                const uint32_t gc = cp.clist[lc];
+                lcoff[lc + 1] = lcoff[lc] + (coff[gc + 1] - coff[gc]);
+            }
+            std::vector<uint32_t> lI(nE);
+            std::vector<double> lF(nE), lw(nE, 0.0), lcnt(nC), lclog(nC, 0.0);
+            std::vector<double> leff(nT), lsingle(nT), lprior(nT), lalp(nT);
+            double lntot = 0.0;
+            for (size_t lt = 0; lt < nT; ++lt) {
+                const uint32_t gt = cp.tlist[lt];
+                leff[lt] = eff[gt]; lsingle[lt] = single[gt]; lprior[lt] = prior[gt]; lalp[lt] = alpha[gt];
+                lntot += lsingle[lt] + lprior[lt];
+            }
+            for (size_t lc = 0; lc < nC; ++lc) {
+                const uint32_t gc = cp.clist[lc];
+                lcnt[lc] = cnt[gc];
+                lntot += lcnt[lc];
+                uint64_t dst = lcoff[lc];
+                for (uint64_t e = coff[gc]; e < coff[gc + 1]; ++e, ++dst) {
+                    lI[dst] = g2l[I[e]];
+                    lF[dst] = F[e];
+                }
+            }
+            std::vector<uint64_t> ltoff(nT + 1, 0);
+            for (uint64_t e = 0; e < nE; ++e) ltoff[lI[e] + 1]++;
+            for (size_t lt = 0; lt < nT; ++lt) ltoff[lt + 1] += ltoff[lt];
+            std::vector<uint32_t> ltent(nE);
+            {
+                std::vector<uint64_t> fill(ltoff.begin(), ltoff.end() - 1);
+                for (uint64_t e = 0; e < nE; ++e) ltent[fill[lI[e]]++] = (uint32_t)e;
+            }
+            const auto ltcut = balanced_cuts(nT, P, [&](size_t t) { return ltoff[t] + t; });
+            const auto lccut = balanced_cuts(nC, P, [&](size_t c) { return lcoff[c] + c; });
+            std::vector<double> lae(nT), lrpart(P);
+            auto lstep = [&](const double* ain, double* aout, double* cout, char* bigf, bool want_obj, double& obj) -> double {
+                par_blocks(ltcut, [&](int, size_t t0, size_t t1) { for (size_t t = t0; t < t1; ++t) lae[t] = ain[t] / leff[t]; });
+                par_blocks(lccut, [&](int, size_t c0, size_t c1) {
+                    for (size_t c = c0; c < c1; ++c) {
+                        const uint64_t b = lcoff[c], e2 = lcoff[c + 1];
+                        double den = 0.0;
+                        for (uint64_t e = b; e < e2; ++e) { double num = lae[lI[e]] * lF[e]; lw[e] = num; den += num; }
+                        const double d = std::max(den, 1e-300), nk = lcnt[c];
+                        for (uint64_t e = b; e < e2; ++e) lw[e] = lw[e] / d * nk;
+                        if (want_obj) lclog[c] = nk * std::log(d);
+                    }
+                });
+                par_blocks(ltcut, [&](int p, size_t t0, size_t t1) {
+                    double r = 0.0;
+                    for (size_t t = t0; t < t1; ++t) {
+                        double acc = 0.0;
+                        for (uint64_t k = ltoff[t]; k < ltoff[t + 1]; ++k) acc += lw[ltent[k]];
+                        double ct = lsingle[t] + acc;
+                        cout[t] = ct;
+                        double nw = ct + lprior[t];
+                        if (nw > 1.0) {
+                            double x = std::fabs(nw - ain[t]) / nw;
+                            if (x > r) r = x;
+                            bigf[t] = 1;
+                        } else bigf[t] = 0;
+                        aout[t] = nw;
+                    }
+                    lrpart[p] = r;
+                });
+                double r = 0.0;
+                for (double x : lrpart) r = std::max(r, x);
+                if (want_obj) {
+                    double s_cl = det_sum(nC, [&](size_t c) { return lclog[c]; });
+                    double s_si = det_sum(nT, [&](size_t t) { double n = lsingle[t] + lprior[t]; return n > 0 ? n * std::log(lae[t]) : 0.0; });
+                    double z = det_sum(nT, [&](size_t t) { return lae[t]; });
+                    obj = s_cl + s_si - lntot * std::log(z);
+                    if (!std::isfinite(obj)) obj = -INFINITY;
+                }
+                return r;
+            };
+
+            std::vector<double> p1(nT), p2(nT), pe(nT), pn(nT), c1(nT), c2(nT), cn(nT), lcnt_out(nT), prev(nT), fb(nT), fbc(nT), fbprev(nT);
+            std::vector<char> b1(nT), b2(nT), bn(nT), fbb(nT), lbig(nT, 0);
+            const double comp_inc = std::max(1e-6, 1e-10 * lntot);
+            double lrel = 0, fbrel = 0, l_ref = -INFINITY, st_t = 1, stepmax = stepmax0;
+            bool tentative = false;
+            int fe = 0;
+            long long lc_cyc = 0, lc_acc = 0;
+            while (fe < a.max_iter) {
+                double l0 = 0, l1 = 0, le = 0;
+                double r1 = lstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, l0); ++fe;
+                if (tentative) {
+                    tentative = false;
+                    if (!(l0 >= l_ref - comp_inc)) {
+                        if (st_t == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
+                        lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel;
+                        --lc_acc;
+                        if (fe >= a.min_iter && lrel < giant_tol) break;
+                        continue;
+                    }
+                    if (st_t == stepmax) stepmax = mstep * stepmax;
+                }
+                if ((fe >= a.min_iter && r1 < giant_tol) || fe >= a.max_iter) { prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = r1; break; }
+                double r2 = lstep(p1.data(), p2.data(), c2.data(), b2.data(), true, l1); ++fe;
+                ++lc_cyc;
+                auto ok = [&](size_t t) { return lalp[t] > 0 && p1[t] > 0 && p2[t] > 0; };
+                double sr2 = det_sum(nT, [&](size_t t) { if (!ok(t)) return 0.0; double q = tr(p1[t]) - tr(lalp[t]); return q * q; });
+                double sv2 = det_sum(nT, [&](size_t t) { if (!ok(t)) return 0.0; double v = tr(p2[t]) - 2.0 * tr(p1[t]) + tr(lalp[t]); return v * v; });
+                double st = sv2 > 0 ? std::sqrt(sr2 / sv2) : 1.0;
+                st = std::max(1.0, std::min(stepmax, st));
+                bool ext = false;
+                if (std::fabs(st - 1.0) > 0.01 && fe < a.max_iter && !(fe + 1 >= a.min_iter && r2 < giant_tol)) {
+                    bool fin = true;
+                    par_blocks(ltcut, [&](int, size_t t0, size_t t1) {
+                        for (size_t t = t0; t < t1; ++t) {
+                            if (!ok(t)) { pe[t] = p2[t]; continue; }
+                            double l = tr(lalp[t]), q = tr(p1[t]) - l, v = tr(p2[t]) - 2.0 * tr(p1[t]) + l;
+                            double x = l + 2.0 * st * q + st * st * v;
+                            pe[t] = logsp ? std::exp(x) : std::max(x, 1e-6 * p2[t]);
+                        }
+                    });
+                    for (size_t t = 0; t < nT && fin; ++t) fin = std::isfinite(pe[t]);
+                    if (fin) {
+                        double rn = lstep(pe.data(), pn.data(), cn.data(), bn.data(), false, le); ++fe;
+                        fb.swap(p2); fbc.swap(c2); fbb.swap(b2); fbprev = p1; fbrel = r2;
+                        prev = pe; lalp.swap(pn); lcnt_out.swap(cn); lbig.swap(bn); lrel = rn;
+                        l_ref = l0; st_t = st; tentative = true; ext = true; ++lc_acc;
+                    } else if (st == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
+                }
+                if (!ext) {
+                    prev = p1; lalp.swap(p2); lcnt_out.swap(c2); lbig.swap(b2); lrel = r2;
+                    if (st == stepmax && std::fabs(st - 1.0) > 0.01) stepmax = mstep * stepmax;
+                    else if (std::fabs(st - 1.0) <= 0.01) stepmax = std::max(stepmax, mstep * stepmax0);
+                }
+                if (!tentative && fe >= a.min_iter && lrel < giant_tol) break;
+            }
+            for (size_t lt = 0; lt < nT; ++lt) {
+                const uint32_t gt = cp.tlist[lt];
+                alpha[gt] = lalp[lt]; counts[gt] = lcnt_out[lt]; anew[gt] = prev[lt]; big[gt] = lbig[lt];
+                g2l[gt] = NOCL;
+            }
+            comp_fe[ci] = fe; comp_rel[ci] = lrel; comp_cyc[ci] = lc_cyc; comp_acc[ci] = lc_acc;
+            max_giant_fe = std::max(max_giant_fe, fe);
+        }
+        const double giant_s = wall() - t_g0;
+
+        // (B) Solve all remaining components (nC <= GIANT_THRESH) in parallel across P threads
+        for (size_t ci = n_giant; ci < NCOMP; ++ci) {
+            const auto& tl = cc_comps[ci].tlist;
+            for (size_t lt = 0; lt < tl.size(); ++lt) g2l[tl[lt]] = (uint32_t)lt;
+        }
+#ifdef _OPENMP
+#pragma omp parallel num_threads(P)
+#endif
+        {
+            std::vector<uint32_t> lcoff, lI;
+            std::vector<double> lF, lcnt, leff, lsingle, lprior;
+            std::vector<double> lalp, lae, p1, p2, pe, pn, c1, c2, cn, lcnt_out, prev, fb, fbc, fbprev;
+            std::vector<char> b1, b2, bn, fbb, lbig;
+
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+            for (size_t ci = n_giant; ci < NCOMP; ++ci) {
+                const auto& cp = cc_comps[ci];
+                const size_t nT = cp.tlist.size(), nC = cp.clist.size();
+                const size_t nE = (size_t)cp.nE;
+                lcoff.resize(nC + 1);
+                lcoff[0] = 0;
+                for (size_t lc = 0; lc < nC; ++lc) {
+                    const uint32_t gc = cp.clist[lc];
+                    lcoff[lc + 1] = lcoff[lc] + (uint32_t)(coff[gc + 1] - coff[gc]);
+                }
+                lI.resize(nE); lF.resize(nE); lcnt.resize(nC);
+                leff.resize(nT); lsingle.resize(nT); lprior.resize(nT); lalp.resize(nT);
+                double lntot = 0.0;
+                for (size_t lt = 0; lt < nT; ++lt) {
+                    const uint32_t gt = cp.tlist[lt];
+                    leff[lt] = eff[gt]; lsingle[lt] = single[gt]; lprior[lt] = prior[gt]; lalp[lt] = alpha[gt];
+                    lntot += lsingle[lt] + lprior[lt];
+                }
+                for (size_t lc = 0; lc < nC; ++lc) {
+                    const uint32_t gc = cp.clist[lc];
+                    lcnt[lc] = cnt[gc];
+                    lntot += lcnt[lc];
+                    uint32_t dst = lcoff[lc];
+                    for (uint64_t e = coff[gc]; e < coff[gc + 1]; ++e, ++dst) {
+                        lI[dst] = g2l[I[e]];
+                        lF[dst] = F[e];
+                    }
+                }
+                lae.resize(nT);
+                p1.resize(nT); p2.resize(nT); pe.resize(nT); pn.resize(nT);
+                c1.resize(nT); c2.resize(nT); cn.resize(nT); lcnt_out.resize(nT);
+                prev.resize(nT); fb.resize(nT); fbc.resize(nT); fbprev.resize(nT);
+                b1.resize(nT); b2.resize(nT); bn.resize(nT); fbb.resize(nT); lbig.assign(nT, 0);
+
+                // Fused single-pass E+M step: zero w[E], zero tent[E], L1-resident!
+                auto fstep = [&](const double* ain, double* aout, double* cout, char* bigf, bool want_obj, double& obj) -> double {
+                    for (size_t t = 0; t < nT; ++t) {
+                        lae[t] = ain[t] / leff[t];
+                        cout[t] = lsingle[t];
+                    }
+                    double s_cl = 0.0;
+                    const uint32_t* pI = lI.data();
+                    const double* pF = lF.data();
+                    for (size_t c = 0; c < nC; ++c) {
+                        const uint32_t b = lcoff[c], e2 = lcoff[c + 1];
+                        double den = 0.0;
+                        for (uint32_t e = b; e < e2; ++e) den += lae[pI[e]] * pF[e];
+                        const double d = std::max(den, 1e-300);
+                        const double scale = lcnt[c] / d;
+                        for (uint32_t e = b; e < e2; ++e) cout[pI[e]] += lae[pI[e]] * pF[e] * scale;
+                        if (want_obj) s_cl += lcnt[c] * std::log(d);
+                    }
+                    double r = 0.0;
+                    for (size_t t = 0; t < nT; ++t) {
+                        const double nw = cout[t] + lprior[t];
+                        if (nw > 1.0) {
+                            const double x = std::fabs(nw - ain[t]) / nw;
+                            if (x > r) r = x;
+                            bigf[t] = 1;
+                        } else bigf[t] = 0;
+                        aout[t] = nw;
+                    }
+                    if (want_obj) {
+                        double s_si = 0.0, z = 0.0;
+                        for (size_t t = 0; t < nT; ++t) {
+                            const double n = lsingle[t] + lprior[t];
+                            if (n > 0.0) s_si += n * std::log(lae[t]);
+                            z += lae[t];
+                        }
+                        obj = s_cl + s_si - lntot * std::log(z);
+                        if (!std::isfinite(obj)) obj = -INFINITY;
+                    }
+                    return r;
+                };
+
+                const double comp_inc = std::max(1e-6, 1e-10 * lntot);
+                double lrel = 0.0, fbrel = 0.0, l_ref = -INFINITY, st_t = 1.0, stepmax = stepmax0;
+                bool tentative = false;
+                int fe = 0;
+                long long lc_cyc = 0, lc_acc = 0;
+                while (fe < a.max_iter) {
+                    double l0 = 0.0, l1 = 0.0, le = 0.0;
+                    const double r1 = fstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, l0); ++fe;
+                    if (tentative) {
+                        tentative = false;
+                        if (!(l0 >= l_ref - comp_inc)) {
+                            if (st_t == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
+                            lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel;
+                            --lc_acc;
+                            if (fe >= a.min_iter && lrel < norm_tol) break;
+                            continue;
+                        }
+                        if (st_t == stepmax) stepmax = mstep * stepmax;
+                    }
+                    if ((fe >= a.min_iter && r1 < norm_tol) || fe >= a.max_iter) { prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = r1; break; }
+                    const double r2 = fstep(p1.data(), p2.data(), c2.data(), b2.data(), true, l1); ++fe;
+                    ++lc_cyc;
+                    double sr2 = 0.0, sv2 = 0.0;
+                    for (size_t t = 0; t < nT; ++t) {
+                        if (lalp[t] > 0.0 && p1[t] > 0.0 && p2[t] > 0.0) {
+                            const double l = tr(lalp[t]), q = tr(p1[t]) - l, v = tr(p2[t]) - 2.0 * tr(p1[t]) + l;
+                            sr2 += q * q;
+                            sv2 += v * v;
+                        }
+                    }
+                    double st = sv2 > 0.0 ? std::sqrt(sr2 / sv2) : 1.0;
+                    st = std::max(1.0, std::min(stepmax, st));
+                    bool ext = false;
+                    if (std::fabs(st - 1.0) > 0.01 && fe < a.max_iter && !(fe + 1 >= a.min_iter && r2 < norm_tol)) {
+                        bool fin = true;
+                        for (size_t t = 0; t < nT; ++t) {
+                            if (!(lalp[t] > 0.0 && p1[t] > 0.0 && p2[t] > 0.0)) { pe[t] = p2[t]; continue; }
+                            const double l = tr(lalp[t]), q = tr(p1[t]) - l, v = tr(p2[t]) - 2.0 * tr(p1[t]) + l;
+                            const double x = l + 2.0 * st * q + st * st * v;
+                            pe[t] = logsp ? std::exp(x) : std::max(x, 1e-6 * p2[t]);
+                            if (!std::isfinite(pe[t])) { fin = false; break; }
+                        }
+                        if (fin) {
+                            const double rn = fstep(pe.data(), pn.data(), cn.data(), bn.data(), false, le); ++fe;
+                            fb.swap(p2); fbc.swap(c2); fbb.swap(b2); fbprev = p1; fbrel = r2;
+                            prev = pe; lalp.swap(pn); lcnt_out.swap(cn); lbig.swap(bn); lrel = rn;
+                            l_ref = l0; st_t = st; tentative = true; ext = true; ++lc_acc;
+                        } else if (st == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
+                    }
+                    if (!ext) {
+                        prev = p1; lalp.swap(p2); lcnt_out.swap(c2); lbig.swap(b2); lrel = r2;
+                        if (st == stepmax && std::fabs(st - 1.0) > 0.01) stepmax = mstep * stepmax;
+                        else if (std::fabs(st - 1.0) <= 0.01) stepmax = std::max(stepmax, mstep * stepmax0);
+                    }
+                    if (!tentative && fe >= a.min_iter && lrel < norm_tol) break;
+                }
+                for (size_t lt = 0; lt < nT; ++lt) {
+                    const uint32_t gt = cp.tlist[lt];
+                    alpha[gt] = lalp[lt]; counts[gt] = lcnt_out[lt]; anew[gt] = prev[lt]; big[gt] = lbig[lt];
+                }
+                comp_fe[ci] = fe; comp_rel[ci] = lrel; comp_cyc[ci] = lc_cyc; comp_acc[ci] = lc_acc;
+            }
+        }
+        it = 0; rel = 0.0; n_cycles = 0; n_accept = 0;
+        long long sum_fe = 0;
+        for (size_t ci = 0; ci < NCOMP; ++ci) {
+            it = std::max(it, comp_fe[ci]);
+            rel = std::max(rel, comp_rel[ci]);
+            n_cycles += comp_cyc[ci];
+            n_accept += comp_acc[ci];
+            sum_fe += comp_fe[ci];
+        }
+        const size_t max_c = NCOMP ? cc_comps[0].clist.size() : 0;
+        logm(sfmt("[INFO] EM acceleration: SQUAREM-CC (%s, %s components, max %s classes, %zu giant [%d steps/%.1fs]) | "
+                  "mean %.1f / max %d steps, %lld extrapolations kept",
+                  logsp ? "log space" : "linear", commas((long long)NCOMP).c_str(),
+                  commas((long long)max_c).c_str(), n_giant, max_giant_fe, giant_s,
+                  NCOMP ? (double)sum_fe / (double)NCOMP : 0.0, it, n_accept));
     } else {
         // SQUAREM (Varadhan & Roland 2008, scheme 3); extrapolated values are floored at 1e-6 x the plain-EM value
         // (a target is never set to 0, which EM could not undo).
@@ -1361,9 +1770,24 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
     bool has_ll = false;
     if (!a.compat100) {
         if (clog.size() != C) clog.assign(C, 0.0);
-        std::vector<double> sa(T), sc(T);
-        std::vector<char> sb(T);
-        step(alpha.data(), sa.data(), sc.data(), sb.data(), true, loglik);
+        par_blocks(tcut, [&](int, size_t t0, size_t t1) { for (size_t t = t0; t < t1; ++t) ae[t] = alpha[t] / eff[t]; });
+        if (C) {
+            par_blocks(ccut, [&](int, size_t c0, size_t c1) {
+                for (size_t c = c0; c < c1; ++c) {
+                    double den = 0.0;
+                    for (uint64_t e = coff[c]; e < coff[c + 1]; ++e) den += ae[I[e]] * F[e];
+                    clog[c] = cnt[c] * std::log(std::max(den, 1e-300));
+                }
+            });
+        }
+        double s_cl = det_sum(C, [&](size_t c) { return clog[c]; });
+        double s_si = det_sum(T, [&](size_t t) {
+            double n = single[t] + prior[t];
+            return n > 0 ? n * std::log(ae[t]) : 0.0;
+        });
+        double z = det_sum(T, [&](size_t t) { return ae[t]; });
+        double ntot = det_sum(T, [&](size_t t) { return single[t] + prior[t]; }) + det_sum(C, [&](size_t c) { return cnt[c]; });
+        loglik = s_cl + s_si - ntot * std::log(z);
         has_ll = std::isfinite(loglik);
         if (has_ll) logm(sfmt("[INFO] EM log-likelihood of the estimate: %.4f (multinomial, up to a constant)", loglik));
     }

@@ -27,15 +27,18 @@ static inline uint64_t fmix64(uint64_t k) {
     k ^= k >> 33;
     return k;
 }
-static inline int bcode(char c) {
-    switch (c) {
-        case 'A': case 'a': return 0;
-        case 'C': case 'c': return 1;
-        case 'G': case 'g': return 2;
-        case 'T': case 't': return 3;
-        default: return -1;
+struct BcodeTable {
+    int8_t t[256];
+    constexpr BcodeTable() : t{} {
+        for (int i = 0; i < 256; ++i) t[i] = -1;
+        t[(unsigned char)'A'] = t[(unsigned char)'a'] = 0;
+        t[(unsigned char)'C'] = t[(unsigned char)'c'] = 1;
+        t[(unsigned char)'G'] = t[(unsigned char)'g'] = 2;
+        t[(unsigned char)'T'] = t[(unsigned char)'t'] = 3;
     }
-}
+};
+static constexpr BcodeTable BCODE{};
+static inline int bcode(char c) { return (int)BCODE.t[(unsigned char)c]; }
 static inline uint64_t revcomp(uint64_t km, int k) {
     uint64_t r = 0;
     for (int i = 0; i < k; ++i) { r = (r << 2) | (3 - (km & 3)); km >>= 2; }
@@ -606,6 +609,37 @@ void LineageEngine::kmer_eval(const Rec* recs, size_t n, double* p, int& status,
     const int k = mk_.k;
     const uint64_t kmask = k == 32 ? ~0ULL : ((1ULL << (2 * k)) - 1);
     const int shift = 2 * (k - 1);
+    const int bshift = 64 - mk_.b;
+    const uint32_t* m_off = mk_.off.data();
+    const uint64_t* m_h = mk_.h.data();
+    const uint8_t* m_mask = mk_.mask.data();
+    // 1.1.3: batched two-stage software prefetching over MarkerIndex (hides DRAM latency on 300MB-1.2GB marker tables)
+    constexpr size_t QCAP = 256;
+    uint64_t qh[QCAP];
+    uint32_t qa[QCAP], qe[QCAP];
+    auto flush_q = [&](size_t qn) {
+        for (size_t i = 0; i < qn; ++i) __builtin_prefetch(m_off + (qh[i] >> bshift), 0, 1);
+        for (size_t i = 0; i < qn; ++i) {
+            const uint64_t bk = qh[i] >> bshift;
+            const uint32_t a = m_off[bk], e = m_off[bk + 1];
+            qa[i] = a; qe[i] = e;
+            if (a < e) {
+                __builtin_prefetch(m_h + a, 0, 1);
+                __builtin_prefetch(m_mask + a, 0, 1);
+            }
+        }
+        for (size_t i = 0; i < qn; ++i) {
+            const uint64_t x = qh[i];
+            for (uint32_t j = qa[i], e = qe[i]; j < e; ++j) {
+                if (m_h[j] == x) {
+                    uint8_t m = m_mask[j];
+                    for (size_t l = 0; m; ++l, m >>= 1) h[l] += m & 1;
+                    break;
+                }
+            }
+        }
+    };
+    size_t qn = 0;
     for (std::string_view s : {s1, s2}) {
         uint64_t fw = 0, rc = 0;
         int len = 0;
@@ -616,16 +650,17 @@ void LineageEngine::kmer_eval(const Rec* recs, size_t n, double* p, int& status,
             rc = (rc >> 2) | ((uint64_t)(3 - c) << shift);
             if (++len < k) continue;
             if (mk_.canonical) {
-                uint8_t m = mk_.get(fw < rc ? fw : rc);
-                for (size_t l = 0; m; ++l, m >>= 1) h[l] += m & 1;
+                qh[qn++] = fmix64(fw < rc ? fw : rc);
+                if (qn == QCAP) { flush_q(qn); qn = 0; }
             } else {
-                uint8_t m = mk_.get(fw);
-                for (size_t l = 0; m; ++l, m >>= 1) h[l] += m & 1;
-                m = mk_.get(rc);
-                for (size_t l = 0; m; ++l, m >>= 1) h[l] += m & 1;
+                qh[qn++] = fmix64(fw);
+                if (qn == QCAP) { flush_q(qn); qn = 0; }
+                qh[qn++] = fmix64(rc);
+                if (qn == QCAP) { flush_q(qn); qn = 0; }
             }
         }
     }
+    if (qn) flush_q(qn);
     long long total = 0;
     for (size_t l = 0; l < L; ++l) total += h[l];
     hits = total;
@@ -644,7 +679,7 @@ void LineageEngine::kmer_eval(const Rec* recs, size_t n, double* p, int& status,
     else status = 1;
 }
 
-void LineageEngine::snp_eval(const Rec* recs, const std::vector<uint32_t>& idx, LinScratch& s, double* p, int& status,
+void LineageEngine::snp_eval(const Rec* recs, const uint32_t* idx, size_t n_idx, LinScratch& s, double* p, int& status,
                              int& best, long long& nsnp) const {
     const size_t L = snp_.lineages.size();
     best = -1;
@@ -652,14 +687,13 @@ void LineageEngine::snp_eval(const Rec* recs, const std::vector<uint32_t>& idx, 
     const int tid = snp_tid_[recs[idx[0]].rid];
     auto uniform = [&](int st) { for (size_t i = 0; i < L; ++i) p[i] = 1.0 / (double)L; status = st; };
     if (tid < 0) { uniform(2); return; }
-    s.ll.assign(L, 0.0);
-    double* ll = s.ll.data();
+    double ll[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const uint64_t b0 = snp_.beg[tid], b1 = snp_.beg[tid + 1];
     const int32_t* P = snp_.pos.data();
     const double eps = o_.error_rate;
     long long total = 0;
-    for (uint32_t ri : idx) {
-        const Rec& r = recs[ri];
+    for (size_t k_i = 0; k_i < n_idx; ++k_i) {
+        const Rec& r = recs[idx[k_i]];
         if (r.seq == "*") continue;
         long long rpos = r.pos - 1, qpos = 0;
         for_cigar(r.cigar, [&](char op, long long len) {
@@ -693,14 +727,15 @@ void LineageEngine::snp_eval(const Rec* recs, const std::vector<uint32_t>& idx, 
             else if (op == 'D' || op == 'N') rpos += len;
         });
     }
+    (void)s;
     nsnp = total;
     if (total == 0) { uniform(2); return; }
     double mx = ll[0];
     for (size_t i = 1; i < L; ++i) mx = std::max(mx, ll[i]);
     if (snp_.msa && total >= 3 && !o_.no_chimeric && mx < std::max(-6.0, -2.0 * (double)total)) { uniform(3); return; }
-    std::vector<double> lk(L);
+    double lk[8] = {};
     for (size_t i = 0; i < L; ++i) lk[i] = std::exp(ll[i] - mx);
-    double sm = np_pairwise(lk.data(), L);
+    double sm = np_pairwise(lk, L);
     for (size_t i = 0; i < L; ++i) p[i] = lk[i] / sm;
     int bi = 0;
     for (size_t i = 1; i < L; ++i) if (p[i] > p[bi]) bi = (int)i;
@@ -711,11 +746,12 @@ void LineageEngine::snp_eval(const Rec* recs, const std::vector<uint32_t>& idx, 
 static double entropy_np(const double* v, size_t n) {
     double s = np_pairwise(v, n);
     if (s <= 0) return 0.0;
-    std::vector<double> q;
-    for (size_t i = 0; i < n; ++i) { double x = v[i] / s; if (x > 0) q.push_back(x); }
-    if (q.size() <= 1) return 0.0;
-    for (auto& x : q) x = x * std::log2(x);
-    return -np_pairwise(q.data(), q.size());
+    double q[8] = {};
+    size_t qn = 0;
+    for (size_t i = 0; i < n; ++i) { double x = v[i] / s; if (x > 0) q[qn++] = x; }
+    if (qn <= 1) return 0.0;
+    for (size_t i = 0; i < qn; ++i) q[i] = q[i] * std::log2(q[i]);
+    return -np_pairwise(q, qn);
 }
 
 static const char* KST[4] = {"Specific", "Conflict_Weighted", "Weak_Evidence", "Ambiguous_None"};
@@ -765,25 +801,26 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
                             // scoped to the "if (!cands.empty())" block, this copy survives to the end of eval())
     uint32_t s_rid = NOCL;
     if (snp_on) {
-        struct Cand { uint32_t rid; int nm; std::vector<uint32_t> idx; };
-        std::vector<Cand> cands;
+        s.cands.clear();
+        s.cand_idx.clear();
         for (size_t i = 0; i < s.rr.size();) {
             size_t j = i;
-            Cand c{s.rr[i].first, 0, {}};
+            const uint32_t rid = s.rr[i].first;
+            const uint32_t ibeg = (uint32_t)s.cand_idx.size();
             int m1 = NM_INF, m2 = NM_INF;
             bool seq = false;
-            while (j < s.rr.size() && s.rr[j].first == c.rid) {
+            while (j < s.rr.size() && s.rr[j].first == rid) {
                 const Rec& r = recs[s.rr[j].second];
-                c.idx.push_back(s.rr[j].second);
+                s.cand_idx.push_back(s.rr[j].second);
                 if (r.seq != "*") seq = true;
                 if (r.flag & 0x80) m2 = std::min(m2, r.nm); else m1 = std::min(m1, r.nm);
                 ++j;
             }
-            c.nm = (m1 < NM_INF ? m1 : 0) + (m2 < NM_INF ? m2 : 0);
-            if (seq) cands.push_back(std::move(c));
+            const int nm = (m1 < NM_INF ? m1 : 0) + (m2 < NM_INF ? m2 : 0);
+            if (seq) s.cands.push_back(LinScratch::SnpCand{rid, nm, ibeg, (uint32_t)s.cand_idx.size()});
             i = j;
         }
-        if (!cands.empty()) {
+        if (!s.cands.empty()) {
             const size_t L = snp_lins.size();
             double tp[8];
             int tst, tbest;
@@ -791,8 +828,8 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
             long long best_n = -1;
             int best_nm = NM_INF;
             if (dbg_snp) {
-                for (auto& c : cands) {
-                    snp_eval(recs, c.idx, s, tp, tst, tbest, tn);
+                for (const auto& c : s.cands) {
+                    snp_eval(recs, s.cand_idx.data() + c.idx_beg, c.idx_end - c.idx_beg, s, tp, tst, tbest, tn);
                     dbg_snp->append(qname);
                     dbg_snp->push_back('\t');
                     dbg_snp->append(ref_gene_rdot_[c.rid]);
@@ -803,10 +840,10 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
                 }
             }
             int min_nm = NM_INF;
-            for (auto& c : cands) min_nm = std::min(min_nm, c.nm);
+            for (const auto& c : s.cands) min_nm = std::min(min_nm, c.nm);
             uint32_t best_lin_mask = 0;
             if (o_.snp_tie_guard && !ref_snp_lin_.empty()) {
-                for (auto& c : cands) {
+                for (const auto& c : s.cands) {
                     if (c.nm != min_nm) continue;
                     int8_t li = ref_snp_lin_[c.rid];
                     if (li >= 0) best_lin_mask |= (1u << li);
@@ -817,10 +854,10 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
                 for (size_t l = 0; l < L; ++l) ps[l] = 1.0 / (double)L;
                 sst = 2; sbest = -1; best_n = 0;
             } else {
-                for (auto& c : cands) {
+                for (const auto& c : s.cands) {
                     if (o_.snp_pick == "best" && c.nm != min_nm) continue;
                     if (o_.snp_pick == "first" && s_rid != NOCL) break;
-                    snp_eval(recs, c.idx, s, tp, tst, tbest, tn);
+                    snp_eval(recs, s.cand_idx.data() + c.idx_beg, c.idx_end - c.idx_beg, s, tp, tst, tbest, tn);
                     ++st.snp_rows;
                     bool take = false;
                     if (s_rid == NOCL) take = true;
@@ -843,6 +880,7 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
     // ---- fusion (merge_poe) or the single available route
     const size_t NL = em_lins.size();
     double row[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int wc = 1;
     std::string status;
     if (has_k && has_s) {
         ++st.both;
@@ -865,27 +903,35 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
         for (size_t i = 0; i < NL; ++i) row[i] = tot > 0 ? raw[i] / tot : 1.0 / (double)NL;
         size_t bi = 0;
         for (size_t i = 1; i < NL; ++i) if (row[i] > row[bi]) bi = i;
-        if (row[bi] > 0.9) { status = "Specific_Soft(" + em_lins[bi] + ")"; st.fused_st[0]++; }
-        else { status = "Multi_Lineage"; st.fused_st[1]++; }
+        if (row[bi] > 0.9) { wc = 0; st.fused_st[0]++; if (prow) status = "Specific_Soft(" + em_lins[bi] + ")"; }
+        else { wc = 1; st.fused_st[1]++; if (prow) status = "Multi_Lineage"; }
     } else if (has_k) {
         for (size_t i = 0; i < NL; ++i) row[i] = map_k_[i] >= 0 ? pk[map_k_[i]] : 1.0 / (double)NL;
         if (snp_on) {
             ++st.kmer_only;
             size_t bi = 0;
             for (size_t i = 1; i < NL; ++i) if (row[i] > row[bi]) bi = i;
-            if (row[bi] > 0.9) { status = "Specific_Kmer(" + em_lins[bi] + ")"; st.fused_st[2]++; }
-            else { status = "Multi_Kmer"; st.fused_st[3]++; }
-        } else status = KST[kst];
+            if (row[bi] > 0.9) { wc = 0; st.fused_st[2]++; if (prow) status = "Specific_Kmer(" + em_lins[bi] + ")"; }
+            else { wc = 1; st.fused_st[3]++; if (prow) status = "Multi_Kmer"; }
+        } else {
+            wc = (kst == 0) ? 0 : (kst == 1 ? 1 : 2);
+            if (prow) status = KST[kst];
+        }
     } else if (has_s) {
         for (size_t i = 0; i < NL; ++i) row[i] = map_s_[i] >= 0 ? ps[map_s_[i]] : 1.0 / (double)NL;
         if (kmer_on) {
             ++st.snp_only;
             size_t bi = 0;
             for (size_t i = 1; i < NL; ++i) if (row[i] > row[bi]) bi = i;
-            if (row[bi] > 0.9) { status = "Specific_SNP(" + em_lins[bi] + ")"; st.fused_st[4]++; }
-            else { status = "Multi_SNP"; st.fused_st[5]++; }
-        } else if (sst == 0) status = "Specific_Soft(" + snp_.lineages[sbest] + ")";
-        else status = sst == 1 ? "Multi_Lineage" : (sst == 2 ? "No_SNP_Covered" : "Chimeric_Drop");
+            if (row[bi] > 0.9) { wc = 0; st.fused_st[4]++; if (prow) status = "Specific_SNP(" + em_lins[bi] + ")"; }
+            else { wc = 1; st.fused_st[5]++; if (prow) status = "Multi_SNP"; }
+        } else if (sst == 0) {
+            wc = 0;
+            if (prow) status = "Specific_Soft(" + snp_.lineages[sbest] + ")";
+        } else {
+            wc = (sst == 1) ? 1 : 2;
+            if (prow) status = sst == 1 ? "Multi_Lineage" : (sst == 2 ? "No_SNP_Covered" : "Chimeric_Drop");
+        }
     } else return false;
     for (size_t i = 0; i < NL; ++i) row[i] = py_round4(row[i]);
     if (prow) {
@@ -897,9 +943,9 @@ bool LineageEngine::eval(const Rec* recs, size_t n, std::string_view qname, LinS
         prow->push_back('\t');
         prow->append(status);
         prow->push_back('\n');
+        wc = status_class_w(status, o_);
     }
     // ---- EM factors (em_global: status weight, p_alpha, p_floor)
-    const int wc = status_class_w(status, o_);
     if (spec) {   // 1.1.1 (--lineage-rescue)
         size_t bi = 0;
         for (size_t i = 1; i < NL; ++i) if (row[i] > row[bi]) bi = i;

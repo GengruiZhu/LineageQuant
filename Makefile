@@ -1,5 +1,5 @@
-# LineageQuant 1.1.2 (C++17, OpenMP, zlib) -> bin/lq (= bin/lineagequant) + bin/lqcore    (bash build.sh does this safely)
-#   make                      portable build (SSE4.2/POPCNT: runs on every node of the cluster)
+# LineageQuant 1.1.3 (C++17, OpenMP, zlib) -> bin/lq (= bin/lineagequant) + bin/lqcore    (bash build.sh does this safely)
+#   make                      portable build (SSE4.2/POPCNT baseline + runtime AVX2 auto-dispatch)
 #   make ARCHFLAGS=-march=native    tuned for the build machine (only if all compute nodes share its CPU)
 #   make CXX=g++-12           choose a compiler (GCC >= 7 or clang >= 6 for C++17)
 #   make STATIC=              link libstdc++ dynamically (if libstdc++.a is missing)

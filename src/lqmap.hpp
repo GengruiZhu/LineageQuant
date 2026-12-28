@@ -35,6 +35,19 @@ struct MapIndex {
     std::vector<uint8_t> seq;              // 0-3 ACGT, 4 anything else (upper-cased)
     std::vector<uint32_t> off;             // bucket -> [off[b], off[b+1]) in low / pos
     std::vector<uint32_t> low, pos;        // per k-mer occurrence: low bits of the code (sorted within bucket), position
+    std::vector<uint32_t> tid_lut;         // 1.1.3: transient O(1) 1024-bp bucket table -> tstart (not stored on disk)
+    void build_tid_lut() {
+        const size_t n = seq.size();
+        const size_t nb = (n >> 10) + 2;
+        tid_lut.resize(nb);
+        uint32_t cur = 0;
+        const uint32_t R = (uint32_t)names.size();
+        for (size_t bk = 0; bk < nb; ++bk) {
+            const uint64_t g = (uint64_t)bk << 10;
+            while (cur + 1 < R && tstart[cur + 1] <= g) ++cur;
+            tid_lut[bk] = cur;
+        }
+    }
     void build(const std::string& fasta, int k, int threads);
     bool load(const std::string& path, const std::string& sig);
     void save(const std::string& path, const std::string& sig) const;
@@ -82,6 +95,12 @@ struct MapIndex {
         }
     }
     inline uint32_t tid_of(uint64_t g) const {
+        if (!tid_lut.empty()) {
+            uint32_t t = tid_lut[g >> 10];
+            const uint64_t* ts = tstart.data();
+            while (ts[t + 1] <= g) ++t;
+            return t;
+        }
         return (uint32_t)(std::upper_bound(tstart.begin(), tstart.end(), g) - tstart.begin() - 1);
     }
 };

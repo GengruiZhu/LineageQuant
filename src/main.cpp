@@ -1,4 +1,4 @@
-// LineageQuant 1.1.2 -- one executable, C++ only
+// LineageQuant 1.1.3 -- one executable, C++ only
 //
 //   lq <command> ...                (bin/lq; bin/lineagequant is the same with the long name)
 //   lqcore <command> ...            (bin/lqcore: the engine name of 0.x / 1.0.0 scripts)
@@ -9,7 +9,7 @@
 #include <sched.h>
 
 #ifndef LQ_VERSION
-#define LQ_VERSION "1.1.2"
+#define LQ_VERSION "1.1.3"
 #endif
 
 namespace lq {

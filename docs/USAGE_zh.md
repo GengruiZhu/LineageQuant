@@ -1,4 +1,4 @@
-# LineageQuant 使用说明（v1.1.2）
+# LineageQuant 使用说明（v1.1.3）
 
 多倍体亚基因组 / 等位拷贝表达定量软件。作者：Yi Chen, Gengrui Zhu
 
@@ -48,9 +48,14 @@ LineageQuant 定量多倍体里"每个亚基因组 / 等位拷贝"的表达量�
   用 `--aligner lqmap --em-accel squarem` 一个 POJ 组织 15–30 分钟。
 - **新增、默认关闭的选项**：`--eff-len fld`、`--gc-bias`、`--marker-clean`、`matrix --tpm-length eff`（1.1.0）；`--lineage-rescue`、`--unassembled-copies`（1.1.1）；
 - **v1.1.2 核心升级**：
-  - **自带比对器提速 2.81× 与双模式**：`--aligner lqmapper`（兼容别名 `lqmap`，严格端到端无空位）与 `--aligner lqmapall`（宽松模式，支持末端悬垂软截断、±3 bp 小缺失/插入、缺失 UTR 边界配对挽救），共享同一索引缓存。
+  - **自带比对器双模式**：`--aligner lqmapper`（兼容别名 `lqmap`，严格端到端无空位；**高多倍体默认推荐**）与 `--aligner lqmapall`（宽松模式，支持末端悬垂软截断、±3 bp 小缺失/插入、缺失 UTR 边界配对挽救；仅建议在草图/仅含 CDS/UTR 截断严重时使用），共享同一索引缓存。
   - **原生 C++ 群体 SNP 建库器 `lq snpdb-pop`**：零外部依赖（无需 `minimap2`/`samtools`/`bcftools`、零 BAM），默认 `--mode cds`（高速 CDS 靶向建库，自动处理跨外显子-内含子边界的 WGS reads，支持 `--ref R3:R3.fa --ref S1:S1.fa` 单遍多亚基因组比对），同时支持 **`--mode genome` 全基因组建库**（分块限内存 `--chunk-mb`，覆盖编码区 + 非编码区/调控区，输出标准 VCF 4.2 + 可选 `--per-sample-vcf` + 可选 `--gff3` 同步投影 `#LQSNP`）。
   - **群体 SNP 全链路精度修复**：修复 `lq snpdb-vcf` 负链基因 `REF/ALT` 未互补的 bug；新增方向性 `--snp-clean`（过滤谱系矛盾/ILS 位点）；内置跨谱系 `min_nm` 平局免疫（默认开启，`--no-snp-tie-guard` 或 `LQ_COMPAT_100=1` 关闭）。
+- **v1.1.3 核心级性能优化（与 v1.1.2 结果逐字节一致）**：
+  - **运行时自动分发 AVX2（32 bp/次）/ SSE4.2（16 bp/次）SIMD**：同一份通用二进制（含 `--static` 静态包）在现代 CPU（AMD EPYC / Intel Xeon）自动启用 AVX2 向量化，老旧节点自动回退 SSE4.2。
+  - **`lq snpdb-pop` 底层重构**：AVX2/SSE4.2 无分支精准快路径、栈上定长环形队列（零堆分配）、64 位压缩对角线投票与延迟二分、未命中读段惰性反向互补、两级软件预取、R1/R2 异步双线程解压 + 无锁分带并行归并。
+  - **连通分量独立 SQUAREM EM（`SQUAREM-CC`）**：将等价类图拆分为数学上完全独立的连通分量，正常分量在 L1/L2 缓存内单遍融合 E+M 独立收敛（消除难收敛簇拖累全基因组陪跑与跨核同步屏障），超大分量自动多线程并行，`-t 1 == -t N` 确定性且收敛到同一全局极大似然解（`LQ_COMPAT_100=1` / `LQ_GLOBAL_EM=1` 保留全局迭代）。
+  - **定量核心零堆分配、O(1) 转录本查表与内存级并行**：消除 `LineageEngine::eval` 与 `FqStream` 热循环内每条读段的堆分配，`MapIndex::tid_of` 改用 1,024 bp 桶 O(1) 查表，并为 `MarkerIndex` / `MapIndex`（含 `mm1` 重播种）加入批量两级软件预取。
 
 ### 定量方式（沿用 1.0.0）
 

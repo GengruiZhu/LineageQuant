@@ -44,8 +44,16 @@ struct SnpIndex {
 };
 
 struct LinScratch {
+    struct SnpCand {
+        uint32_t rid;
+        int nm;
+        uint32_t idx_beg;
+        uint32_t idx_end;
+    };
     std::vector<std::pair<uint32_t, uint32_t>> rr;      // (rid, record index)
     std::vector<double> ll;
+    std::vector<SnpCand> cands;                         // 1.1.3: reused per fragment (zero heap alloc)
+    std::vector<uint32_t> cand_idx;                     // 1.1.3: flat index pool for cands
 };
 
 class LineageEngine {
@@ -76,7 +84,7 @@ private:
     std::vector<int> map_k_, map_s_;                     // em_lins -> index in kmer / snp vectors (-1: absent)
     double LM_ = 0, LX_ = 0;
     void kmer_eval(const Rec* recs, size_t n, double* p, int& status, long long& hits) const;
-    void snp_eval(const Rec* recs, const std::vector<uint32_t>& idx, LinScratch& s, double* p, int& status, int& best,
+    void snp_eval(const Rec* recs, const uint32_t* idx, size_t n_idx, LinScratch& s, double* p, int& status, int& best,
                   long long& nsnp) const;
 };
 

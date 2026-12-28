@@ -4,6 +4,29 @@ All notable changes to LineageQuant are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] — 2026-12-25
+
+### Performance (Core-Level Optimizations — 100% Bit-Exact to 1.1.2)
+- **Runtime-dispatched AVX2 (32 bp/iter) + SSE4.2 (16 bp/iter) SIMD** in both `lqmap` (`Mapper::verify`) and `lq snpdb-pop` (`align_one_read`):
+  - Single portable binary (default `-msse4.2 -mpopcnt`, including `--static` builds) automatically detects CPU `avx2 + popcnt` support at runtime via `__builtin_cpu_supports("avx2")` and dispatches 256-bit AVX2 vector loops on modern servers (AMD EPYC / Intel Xeon) while seamlessly falling back to 128-bit SSE4.2 on older nodes.
+- **Native population SNP caller (`lq snpdb-pop`, `src/popcall.cpp`) core overhaul**:
+  - Exact SIMD full-length verification fast-path (provably bit-identical to Kadane local alignment via forward/backward mismatch-gap optimality check), falling back to scalar Kadane only for overhangs, ambiguous bases, or clustered mismatches.
+  - Zero-allocation fixed stack ring buffer in `extract_minimizers` (eliminates tens of millions of per-read `std::deque` heap allocations).
+  - 64-bit packed `(rev, gdiag, gpos)` diagonal voting with deferred `sid_of()` resolution (skips binary search on singleton hits, cutting transcript/contig lookups 10×–30×) and thread-local reusable candidate buffers.
+  - Lazy reverse-complement encoding (skips reverse-complement construction for unmapped/intronic WGS reads in `--mode cds`).
+  - Two-stage software prefetching (`__builtin_prefetch`) across `ChunkIndex::off` and `keys`/`vals` with linear small-bucket scans.
+  - Asynchronous dual-thread FASTQ decompression (`R1` and `R2` decompressed concurrently into flat zero-allocation chunks) overlapping I/O with OpenMP alignment, linear $O(L)$ direct emit for non-overlapping mate pairs, and lock-free deterministic parallel striped pileup merge & sample rollup.
+- **Core lineage scoring (`src/lineage.cpp`, `src/lineage.hpp`) zero-allocation + MLP prefetch overhaul**:
+  - Eliminated all per-fragment heap allocations in `LineageEngine::eval`, `snp_eval`, and `entropy_np` (reusable flat `LinScratch` candidate pool, stack `double[8]` buffers, 256-byte `BCODE` lookup table, and direct integer status-class dispatch when `--pvals-out` is not requested).
+  - Batched two-stage software prefetching (`off` -> `h`/`mask`) in `LineageEngine::kmer_eval` to hide DRAM latency on large polyploid `MarkerIndex` tables.
+- **Connected-component independent SQUAREM EM (`SQUAREM-CC`, `src/model.cpp`)**:
+  - Decomposes the target–equivalence-class bipartite graph into mathematically independent connected components via Union-Find: normal components (`<= 50,000` classes) run a fused single-pass E+M SQUAREM loop entirely inside CPU L1/L2 cache with zero synchronization barriers and per-component early stopping (preventing a few slow components from forcing tens of thousands of converged clusters to run thousands of extra passes); any giant component (`> 50,000` classes) runs parallelized across all threads. Deterministic across thread counts (`-t 1 == -t N`), reaching the exact same global multinomial maximum likelihood (`LQ_COMPAT_100=1` and `LQ_GLOBAL_EM=1` retain the legacy global loop).
+- **Built-in aligner (`src/lqmap.cpp`, `src/lqmap.hpp`)**:
+  - Runtime-dispatched AVX2 `Mapper::verify`, O(1) 1,024-bp bucket lookup table for `MapIndex::tid_of` (replacing 19-step binary searches on large polyploid transcriptomes; transient in memory, keeping `.bin` index cache format 100% compatible), two-stage software prefetching in both `!mm1` and `mm1` `Mapper::seeds`, and zero-allocation FASTQ header parsing in `FqStream::run()`.
+
+### Documentation
+- Clarified recommended usage boundary for `--aligner lqmapall`: keep default strict `--aligner lqmapper` on high-ploidy multi-copy transcriptomes; reserve `lqmapall` for draft/CDS-only/UTR-incomplete references where overhang/indel rescue is specifically needed.
+
 ## [1.1.2] — 2026-12-07
 
 ### Added

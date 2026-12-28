@@ -12,7 +12,9 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#if defined(__SSE4_2__)
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__SSE4_2__)
 #include <nmmintrin.h>
 #endif
 
@@ -68,6 +70,7 @@ void MapIndex::build(const std::string& fasta, int kk, int threads) {
     if (seq.size() >= 0xFFFFFFF0ull) die("transcriptome too large for lqmap (32-bit positions)");
     const size_t R = names.size();
     if (k == 0) {   // sequences only (sa)
+        build_tid_lut();
         logm(sfmt("[INFO] transcripts: %s (%s bp), %.0fs", commas((long long)R).c_str(), commas((long long)seq.size()).c_str(), wall() - t0));
         return;
     }
@@ -124,6 +127,7 @@ void MapIndex::build(const std::string& fasta, int kk, int threads) {
             for (uint32_t i = a; i < z; ++i) { low[i] = (uint32_t)(tmp[i - a] >> 32); pos[i] = (uint32_t)tmp[i - a]; }
         }
     }
+    build_tid_lut();
     logm(sfmt("[INFO] lqmap index: %s transcripts, %s bp, %s %d-mer positions, %s buckets (%.1f GB), %.0fs",
               commas((long long)R).c_str(), commas((long long)seq.size()).c_str(), commas((long long)tot).c_str(), k,
               commas((long long)NB).c_str(), (seq.size() + 8.0 * tot + 4.0 * NB) / 1e9, wall() - t0));
@@ -179,7 +183,8 @@ bool MapIndex::load(const std::string& path, const std::string& sig) {
     }
     ok = ok && rv(lens) && rv(tstart) && rv(seq) && rv(off) && rv(low) && rv(pos);
     fclose(f);
-    if (!ok) { names.clear(); lens.clear(); tstart.clear(); seq.clear(); off.clear(); low.clear(); pos.clear(); }
+    if (!ok) { names.clear(); lens.clear(); tstart.clear(); seq.clear(); off.clear(); low.clear(); pos.clear(); tid_lut.clear(); }
+    else build_tid_lut();
     return ok;
 }
 
@@ -197,12 +202,63 @@ void Mapper::encode(std::string_view s, int m) {
     }
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static inline bool lqmap_has_avx2() {
+    static const bool has = []() {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("popcnt") != 0;
+    }();
+    return has;
+}
+
+__attribute__((target("avx2,popcnt")))
+static bool verify_avx2_impl(const uint8_t* q, const uint8_t* r, int L, int maxmm, int nceil, int& mm, int& nm) {
+    int a = 0, n = 0, amb = 0, i = 0;
+    const __m256i v4 = _mm256_set1_epi8(4);
+    for (; i + 32 <= L; i += 32) {
+        const __m256i vx = _mm256_loadu_si256((const __m256i*)(q + i));
+        const __m256i vy = _mm256_loadu_si256((const __m256i*)(r + i));
+        const uint32_t ambm = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(vx, v4), _mm256_cmpeq_epi8(vy, v4)));
+        const uint32_t neqm = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(vx, vy));
+        amb += __builtin_popcount(ambm);
+        n += __builtin_popcount(neqm | ambm);
+        a += __builtin_popcount(neqm & ~ambm);
+        if (a > maxmm || amb > nceil) return false;
+    }
+    const __m128i v4s = _mm_set1_epi8(4);
+    for (; i + 16 <= L; i += 16) {
+        const __m128i vx = _mm_loadu_si128((const __m128i*)(q + i));
+        const __m128i vy = _mm_loadu_si128((const __m128i*)(r + i));
+        const uint32_t ambm = (uint32_t)_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(vx, v4s), _mm_cmpeq_epi8(vy, v4s)));
+        const uint32_t neqm = ((uint32_t)~_mm_movemask_epi8(_mm_cmpeq_epi8(vx, vy))) & 0xFFFFu;
+        amb += __builtin_popcount(ambm);
+        n += __builtin_popcount(neqm | ambm);
+        a += __builtin_popcount(neqm & ~ambm);
+        if (a > maxmm || amb > nceil) return false;
+    }
+    for (; i < L; ++i) {
+        const uint8_t x = q[i], y = r[i];
+        const int ab = (x == 4) | (y == 4);
+        amb += ab;
+        n += (x != y) | ab;
+        a += (x != y) & !ab;
+    }
+    if (a > maxmm || amb > nceil) return false;
+    mm = a;
+    nm = n;
+    return true;
+}
+#endif
+
 // mismatches: mm = both ACGT and different (scored), nm = any difference or ambiguous base (the NM tag)
-// 1.1.2: SSE4.2 SIMD vectorized (16 bp/iter) -- 100% bit-for-bit identical to scalar verification.
+// 1.1.3: Runtime-dispatched AVX2 (32 bp/iter) + SSE4.2 (16 bp/iter) SIMD -- 100% bit-identical to scalar.
 bool Mapper::verify(const uint8_t* q, int L, uint64_t g, int maxmm, int& mm, int& nm) const {
     const uint8_t* r = X_.seq.data() + g;
-    int a = 0, n = 0, amb = 0;
     const int nceil = (int)(o_.n_ceil_frac * L);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (lqmap_has_avx2()) return verify_avx2_impl(q, r, L, maxmm, nceil, mm, nm);
+#endif
+    int a = 0, n = 0, amb = 0;
     int i = 0;
 #if defined(__SSE4_2__)
     const __m128i v4 = _mm_set1_epi8(4);
@@ -379,6 +435,16 @@ void Mapper::seeds(int m, int L, int maxmm, bool mm1) {
     const bool perm = o_.permissive;
     const int min_ov = std::min(L, std::max(35, L / 3));
 
+    struct SeedQ { uint64_t code; int o; };
+    constexpr size_t SQ_CAP = 64;
+    SeedQ sq[SQ_CAP];
+    uint32_t s_ba[SQ_CAP], s_bz[SQ_CAP];
+    const uint32_t* x_off = X_.off.data();
+    const uint32_t* x_low = X_.low.data();
+    const uint32_t* x_pos = X_.pos.data();
+    const int x_lb = X_.lowbits;
+    const uint64_t x_lmask = x_lb == 32 ? 0xFFFFFFFFull : ((1ULL << x_lb) - 1);
+
     for (int pass = 0; pass < 2; ++pass) {
         const uint32_t cap = pass == 0 ? (uint32_t)o_.max_occ : (uint32_t)o_.max_occ * 25u;
         diag_.clear();
@@ -390,54 +456,158 @@ void Mapper::seeds(int m, int L, int maxmm, bool mm1) {
             int run = 0;
             int next_o = 0;
             const int last_o = L - K;
-            for (int i = 0; i < L; ++i) {
-                const uint8_t c = q[i];
-                if (c < 4) { code = ((code << 2) | c) & kmask; ++run; }
-                else run = 0;
-                const int o = i + 1 - K;
-                if (o < 0) continue;
-                const bool want = (o == next_o) || (o == last_o);
-                if (o == next_o) next_o += step;
-                if (!want || run < K) continue;
-
-                auto push_pos = [&](uint32_t g) {
-                    if (!perm) {
-                        if (g >= (uint32_t)o) diag_.push_back(((uint64_t)(g - o) << 1) | (uint64_t)sd);
-                    } else {
-                        // In permissive mode, resolve transcript from the seed's true position g so st < 0 never
-                        // underflows into transcript t-1. Pack (tid:28, st_biased:28, sd:1) into uint64_t.
-                        const uint32_t t = X_.tid_of(g);
-                        const int64_t st = (int64_t)g - (int64_t)X_.tstart[t] - (int64_t)o;
-                        const uint64_t st_b = (uint64_t)(uint32_t)(st + (1 << 26)) & 0x0FFFFFFFull;
-                        diag_.push_back(((uint64_t)t << 29) | (st_b << 1) | (uint64_t)sd);
+            if (!mm1) {
+                // 1.1.3: batch seed lookups with two-stage software prefetching (overlaps DRAM misses on 1-2GB index)
+                size_t sqn = 0;
+                auto flush_sq = [&]() {
+                    for (size_t j = 0; j < sqn; ++j) __builtin_prefetch(x_off + (sq[j].code >> x_lb), 0, 1);
+                    for (size_t j = 0; j < sqn; ++j) {
+                        const uint64_t bk = sq[j].code >> x_lb;
+                        const uint32_t a = x_off[bk], z = x_off[bk + 1];
+                        s_ba[j] = a; s_bz[j] = z;
+                        if (a < z) {
+                            __builtin_prefetch(x_low + a, 0, 1);
+                            __builtin_prefetch(x_pos + a, 0, 1);
+                        }
+                    }
+                    for (size_t j = 0; j < sqn; ++j) {
+                        const uint32_t a = s_ba[j], z = s_bz[j];
+                        if (a == z) continue;
+                        const uint32_t lv = (uint32_t)(sq[j].code & x_lmask);
+                        const uint32_t* p = (z - a <= 16) ? x_low + a : std::lower_bound(x_low + a, x_low + z, lv);
+                        if (z - a <= 16) while (p < x_low + z && *p < lv) ++p;
+                        if (p == x_low + z || *p != lv) continue;
+                        const uint32_t lo = (uint32_t)(p - x_low);
+                        uint32_t hi = lo + 1;
+                        while (hi < z && x_low[hi] == lv) ++hi;
+                        if (hi - lo > cap) { ++skipped; continue; }
+                        const int o = sq[j].o;
+                        if (!perm) {
+                            for (uint32_t idx = lo; idx < hi; ++idx) {
+                                const uint32_t g = x_pos[idx];
+                                if (g >= (uint32_t)o) diag_.push_back(((uint64_t)(g - o) << 1) | (uint64_t)sd);
+                            }
+                        } else {
+                            for (uint32_t idx = lo; idx < hi; ++idx) {
+                                const uint32_t g = x_pos[idx];
+                                const uint32_t t = X_.tid_of(g);
+                                const int64_t st = (int64_t)g - (int64_t)X_.tstart[t] - (int64_t)o;
+                                const uint64_t st_b = (uint64_t)(uint32_t)(st + (1 << 26)) & 0x0FFFFFFFull;
+                                diag_.push_back(((uint64_t)t << 29) | (st_b << 1) | (uint64_t)sd);
+                            }
+                        }
+                    }
+                    sqn = 0;
+                };
+                for (int i = 0; i < L; ++i) {
+                    const uint8_t c = q[i];
+                    if (c < 4) { code = ((code << 2) | c) & kmask; ++run; }
+                    else run = 0;
+                    const int o = i + 1 - K;
+                    if (o < 0) continue;
+                    const bool want = (o == next_o) || (o == last_o);
+                    if (o == next_o) next_o += step;
+                    if (!want || run < K) continue;
+                    sq[sqn++] = SeedQ{code, o};
+                    if (sqn == SQ_CAP) flush_sq();
+                }
+                if (sqn) flush_sq();
+            } else {
+                // 1.1.3: batched two-stage prefetching for mm1=true (both in-bucket low scans and o==0 high mutations)
+                size_t sqn = 0;
+                uint64_t hm_codes[96];
+                size_t hmn = 0;
+                auto flush_mm1 = [&]() {
+                    // Prefetch low-scan buckets
+                    for (size_t j = 0; j < sqn; ++j) __builtin_prefetch(x_off + (sq[j].code >> x_lb), 0, 1);
+                    for (size_t j = 0; j < sqn; ++j) {
+                        const uint64_t bk = sq[j].code >> x_lb;
+                        const uint32_t a = x_off[bk], z = x_off[bk + 1];
+                        s_ba[j] = a; s_bz[j] = z;
+                        if (a < z && z - a <= cap * 8u) {
+                            __builtin_prefetch(x_low + a, 0, 1);
+                            __builtin_prefetch(x_pos + a, 0, 1);
+                        }
+                    }
+                    for (size_t j = 0; j < sqn; ++j) {
+                        const int o = sq[j].o;
+                        auto push_pos = [&](uint32_t g) {
+                            if (!perm) {
+                                if (g >= (uint32_t)o) diag_.push_back(((uint64_t)(g - o) << 1) | (uint64_t)sd);
+                            } else {
+                                const uint32_t t = X_.tid_of(g);
+                                const int64_t st = (int64_t)g - (int64_t)X_.tstart[t] - (int64_t)o;
+                                const uint64_t st_b = (uint64_t)(uint32_t)(st + (1 << 26)) & 0x0FFFFFFFull;
+                                diag_.push_back(((uint64_t)t << 29) | (st_b << 1) | (uint64_t)sd);
+                            }
+                        };
+                        X_.find_mm1_low(sq[j].code, cap, push_pos);
+                    }
+                    sqn = 0;
+                    if (hmn) {
+                        uint32_t ha[96], hz[96];
+                        for (size_t j = 0; j < hmn; ++j) __builtin_prefetch(x_off + (hm_codes[j] >> x_lb), 0, 1);
+                        for (size_t j = 0; j < hmn; ++j) {
+                            const uint64_t bk = hm_codes[j] >> x_lb;
+                            const uint32_t a = x_off[bk], z = x_off[bk + 1];
+                            ha[j] = a; hz[j] = z;
+                            if (a < z) {
+                                __builtin_prefetch(x_low + a, 0, 1);
+                                __builtin_prefetch(x_pos + a, 0, 1);
+                            }
+                        }
+                        for (size_t j = 0; j < hmn; ++j) {
+                            const uint32_t a = ha[j], z = hz[j];
+                            if (a == z) continue;
+                            const uint32_t lv = (uint32_t)(hm_codes[j] & x_lmask);
+                            const uint32_t* p = (z - a <= 16) ? x_low + a : std::lower_bound(x_low + a, x_low + z, lv);
+                            if (z - a <= 16) while (p < x_low + z && *p < lv) ++p;
+                            if (p == x_low + z || *p != lv) continue;
+                            const uint32_t lo = (uint32_t)(p - x_low);
+                            uint32_t hi = lo + 1;
+                            while (hi < z && x_low[hi] == lv) ++hi;
+                            if (hi - lo > cap) { ++skipped; continue; }
+                            if (!perm) {
+                                for (uint32_t idx = lo; idx < hi; ++idx) {
+                                    const uint32_t g = x_pos[idx];
+                                    diag_.push_back(((uint64_t)g << 1) | (uint64_t)sd);
+                                }
+                            } else {
+                                for (uint32_t idx = lo; idx < hi; ++idx) {
+                                    const uint32_t g = x_pos[idx];
+                                    const uint32_t t = X_.tid_of(g);
+                                    const int64_t st = (int64_t)g - (int64_t)X_.tstart[t];
+                                    const uint64_t st_b = (uint64_t)(uint32_t)(st + (1 << 26)) & 0x0FFFFFFFull;
+                                    diag_.push_back(((uint64_t)t << 29) | (st_b << 1) | (uint64_t)sd);
+                                }
+                            }
+                        }
+                        hmn = 0;
                     }
                 };
-
-                if (!mm1) {
-                    uint32_t lo, hi;
-                    X_.find(code, lo, hi);
-                    if (hi - lo > cap) { ++skipped; continue; }
-                    for (uint32_t idx = lo; idx < hi; ++idx) push_pos(X_.pos[idx]);
-                } else {
-                    // 1.1.2 fast mm1:
-                    // (a) Single-bucket cache-line scan catches ALL 1-base substitutions in the low `low_bases` bases!
-                    X_.find_mm1_low(code, cap, push_pos);
-                    // (b) Only mutate the high `high_bases` prefix for the very first seed o==0 (plus any gap bases
-                    //     if low_bases < step on gigantic transcriptomes), avoiding 4,000+ redundant lookups per pair!
+                for (int i = 0; i < L; ++i) {
+                    const uint8_t c = q[i];
+                    if (c < 4) { code = ((code << 2) | c) & kmask; ++run; }
+                    else run = 0;
+                    const int o = i + 1 - K;
+                    if (o < 0) continue;
+                    const bool want = (o == next_o) || (o == last_o);
+                    if (o == next_o) next_o += step;
+                    if (!want || run < K) continue;
+                    sq[sqn++] = SeedQ{code, o};
                     if (o == 0) {
                         for (int j = 0; j < high_bases; ++j) {
                             const int sh = 2 * (K - 1 - j);
                             const uint64_t cur = (code >> sh) & 3;
                             for (uint64_t v = 0; v < 4; ++v) {
                                 if (v == cur) continue;
-                                uint32_t lo, hi;
-                                X_.find((code & ~(3ULL << sh)) | (v << sh), lo, hi);
-                                if (hi - lo > cap) { ++skipped; continue; }
-                                for (uint32_t idx = lo; idx < hi; ++idx) push_pos(X_.pos[idx]);
+                                if (hmn < 96) hm_codes[hmn++] = (code & ~(3ULL << sh)) | (v << sh);
                             }
                         }
                     }
+                    if (sqn == SQ_CAP) flush_mm1();
                 }
+                if (sqn || hmn) flush_mm1();
             }
         }
         if (!diag_.empty() || skipped == 0) break;
@@ -971,8 +1141,13 @@ public:
         while (rd.next(l)) {
             int m = (int)(li++ % 4);
             if (m == 0) {
-                auto w = split_ws(l.size() ? l.substr(1) : l);
-                std::string_view nm = w.empty() ? std::string_view() : w[0];
+                // 1.1.3: zero-allocation first-token extraction (eliminates 40M+ vector allocs per sample)
+                const size_t nlen = l.size();
+                size_t p0 = nlen ? 1 : 0;
+                while (p0 < nlen && isspace((unsigned char)l[p0])) ++p0;
+                size_t p1 = p0;
+                while (p1 < nlen && !isspace((unsigned char)l[p1])) ++p1;
+                std::string_view nm = l.substr(p0, p1 - p0);
                 if (nm.size() > 2 && nm[nm.size() - 2] == '/' && (nm.back() == '1' || nm.back() == '2')) nm.remove_suffix(2);
                 b->off.push_back((uint32_t)b->data.size());
                 b->data.append(nm);
