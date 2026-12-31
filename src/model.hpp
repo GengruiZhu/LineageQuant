@@ -57,11 +57,20 @@ struct Opts {
     // alpha and the existing <1-fragment Final_Theta floor already handle a thinly-supported virtual target the
     // same way they handle any other low-evidence cluster member. See article/lq_rethink section 3, "1c".
     bool unassembled_copies = false;
+    int unassembled_nm_credit = 2;           // 1.2.0: mismatch credit for --unassembled-copies when best_nm >= 1 and pv[l] >= spec_thresh (0 = 1.1.1)
+    // 1.2.0: Joint LR+SR equivalence-class likelihood in EM (--lr-ec from `lq lrcount --ec-out`)
+    std::string lr_ec;                       // path to #LQ_LREC_V1 file
+    std::string lr_mode = "joint";           // joint (cluster-profiled two-modality MM/EM) | joint-global | prior (legacy Theta prior)
+    double lr_weight = 1.0;                  // relative likelihood weight per LR molecule (default 1.0 = exact 1:1 observation likelihood)
+    // 1.2.0: Equivalence-class Poisson bootstrap uncertainty & cluster identifiability
+    int bootstrap = 0;                       // number of bootstrap replicates (0 = off; 30-50 recommended)
+    uint64_t boot_seed = 42;                 // deterministic seed (-t 1 == -t N)
+    std::string uncertainty_out, ident_out;  // optional explicit paths (auto-derived from -o when --bootstrap > 0)
     bool no_pin = false;                     // EM: do not pin OpenMP threads to CPUs
     std::vector<std::string> parts;          // em --parts: merge evidence of read chunks
     std::string idxstats_out, write_pvals;   // per-reference counts (samtools idxstats format); fused P table
-    // run: alignment (bowtie2 | lqmap: built-in exact-seed + ungapped verification | sa: Salmon selective alignment)
-    std::string aligner = "bowtie2";
+    // run: alignment (lqmapper: default built-in exact-seed + AVX2/SSE4.2 ungapped | lqmapall: permissive | bowtie2 | sa)
+    std::string aligner = "lqmapper";
     std::string r1, r2, index, bowtie2 = "bowtie2", bt2_opts, bt2_log, part_out, tmpdir;
     int map_k = 21, map_stride = 8, map_max_extra = 3, map_max_occ = 4000, map_max_cand = 1000, map_max_frag = 1000;
     double map_mm_frac = 0.1;                // per mate: mismatches (N not counted) <= frac * read length (= --score-min L,0,-0.1)
@@ -210,6 +219,19 @@ void write_part(const std::string& path, const Model& M, const Evidence& ev, con
 void read_part_refs(const std::string& path, std::vector<std::string>& refs, std::vector<long long>& lens,
                     std::vector<std::string>& lineages);
 void merge_part(const std::string& path, const Model& M, Evidence& ev);
+
+// ------------------------------------------------------------------ 1.2.0 long-read equivalence classes
+struct LREvidence {
+    std::vector<double> single;              // per target (unique LR molecule weights)
+    std::vector<uint64_t> coff;              // CSR offsets into I (size C_lr + 1)
+    std::vector<uint32_t> I;                 // target indices of multi-target LR classes
+    std::vector<double> cnt;                 // molecule weight per multi-target LR class
+    double total_mol = 0.0;                  // total matched LR molecules (single + multi)
+    double dropped_mol = 0.0;                // molecules with no allele present in model
+    long long n_single_classes = 0, n_multi_classes = 0;
+    bool active() const { return total_mol > 0.0; }
+};
+void load_lr_ec(const std::string& path, const Model& M, LREvidence& lrev);
 
 // ------------------------------------------------------------------ EM + output (identical to em_global.py)
 void solve_em(const Model& M, Evidence& ev, const Opts& o, double T0);

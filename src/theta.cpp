@@ -36,7 +36,7 @@ struct TOpts {
     std::string clusters, fasta, r1, r2, lr_prior, outdir = "out", index_dir, index_cache, hits_cache, py_sum = "neumaier";
     int k = 21, threads = 16, min_lr_depth = 5;
     double shrinkage = 10.0;
-    bool adaptive = false, no_bonus = false, binary = false;
+    bool adaptive = false, no_bonus = false, binary = false, skip_scan = false;
 };
 
 void theta_usage() {
@@ -44,11 +44,12 @@ void theta_usage() {
                  "usage: lqcore theta -c CLUSTERS -f FASTA -r1 R1 -r2 R2 [-k 21] [-t THREADS] [-o OUTDIR]\n"
                  "        [--shrinkage 10.0] [--adaptive_shrinkage] [--no_paired_bonus]\n"
                  "        [--longread_prior LongRead_Counts.tsv] [--min_lr_depth 5]\n"
-                 "        [--index_dir DIR | --index-cache FILE] [--hits-cache FILE] [--py-sum neumaier|naive] [--binary]\n"
+                 "        [--index_dir DIR | --index-cache FILE] [--hits-cache FILE] [--py-sum neumaier|naive] [--binary] [--skip-scan]\n"
                  "  same options and output (OUTDIR/Global_Theta_Matrix.tsv) as theta/global_theta.py;\n"
                  "  the k-mer index is cached as DIR/lqcore_theta.k<k>.bin (or FILE);\n"
                  "  --hits-cache keeps the per-copy k-mer hits of this read set, so further runs with another\n"
                  "  --longread_prior (or none) skip the FASTQ scan; the output is the same as with a scan\n"
+                 "  --skip-scan skips the k-mer index and FASTQ scan (uniform initial theta + optional --longread_prior)\n"
                  "  --binary writes OUTDIR/Global_Theta_Matrix.lqb instead (same numbers; `lq export` prints the TSV)\n");
 }
 
@@ -78,10 +79,14 @@ TOpts parse_theta(int argc, char** argv) {
         else if (a == "--no_paired_bonus") o.no_bonus = true;
         else if (a == "--py_sum") o.py_sum = need(i);
         else if (a == "--binary") o.binary = true;
+        else if (a == "--skip_scan") o.skip_scan = true;
         else if (a == "-h" || a == "--help") { theta_usage(); std::exit(0); }
         else { theta_usage(); die("unknown option " + std::string(argv[i])); }
     }
-    if (o.clusters.empty() || o.fasta.empty() || o.r1.empty() || o.r2.empty()) { theta_usage(); die("-c, -f, -r1 and -r2 are required"); }
+    if (o.clusters.empty() || (!o.skip_scan && (o.fasta.empty() || o.r1.empty() || o.r2.empty()))) {
+        theta_usage();
+        die(o.skip_scan ? "-c is required" : "-c, -f, -r1 and -r2 are required");
+    }
     if (o.k < 1 || o.k > 32) die("-k must be 1..32");
     if (o.py_sum != "neumaier" && o.py_sum != "naive") die("--py-sum must be neumaier or naive");
     return o;
@@ -635,27 +640,39 @@ int theta_main(int argc, char** argv) {
 
     ThetaIndex X;
     X.k = o.k;
-    const std::string sig = "k=" + std::to_string(o.k) + "|" + file_sig(o.fasta) + "|" + file_sig(o.clusters);
-    double ti = wall();
-    if (X.load(cache, sig, C.genes.size())) {
-        logm(sfmt("[INFO] Theta index loaded from %s: %s k-mers (%.0fs)", cache.c_str(), commas((long long)X.code.size()).c_str(), wall() - ti));
-    } else {
-        X.build(o.fasta, C, o.threads);
-        X.save(cache, sig);
-    }
-
-    double ts = wall();
     long long nunits = 0;
     std::vector<uint64_t> hits;
-    const std::string hsig = sig + "|" + file_sig(o.r1) + "|" + file_sig(o.r2) + (o.no_bonus ? "|single" : "|paired");
-    if (!o.hits_cache.empty() && load_hits(o.hits_cache, hsig, C.genes.size(), hits, nunits)) {
-        logm(sfmt("[INFO] k-mer hits loaded from %s (%s %s scanned before)", o.hits_cache.c_str(), commas(nunits).c_str(),
-                  o.no_bonus ? "reads" : "pairs"));
+    if (o.skip_scan) {
+        X.probes.assign(C.genes.size(), 0);
+        hits.assign(C.genes.size(), 0);
+        logm("[INFO] Theta k-mer scan skipped (--skip-scan): uniform initial theta" +
+             std::string(hybrid ? " + long-read priors" : ""));
     } else {
-        hits = scan_fastq(o, X, C.genes.size(), nunits);
-        logm(sfmt("[INFO] FASTQ scan (%s): %s %s, %.0fs", o.no_bonus ? "single-end" : "paired-end + bonus",
-                  commas(nunits).c_str(), o.no_bonus ? "reads" : "pairs", wall() - ts));
-        if (!o.hits_cache.empty()) save_hits(o.hits_cache, hsig, hits, nunits);
+        const std::string sig = "k=" + std::to_string(o.k) + "|" + file_sig(o.fasta) + "|" + file_sig(o.clusters);
+        double ti = wall();
+        if (X.load(cache, sig, C.genes.size())) {
+            logm(sfmt("[INFO] Theta index loaded from %s: %s k-mers (%.0fs)", cache.c_str(), commas((long long)X.code.size()).c_str(), wall() - ti));
+        } else {
+            X.build(o.fasta, C, o.threads);
+            X.save(cache, sig);
+        }
+
+        double ts = wall();
+        if (C.genes.empty() || (X.code.empty() && X.iupac.empty())) {
+            hits.assign(C.genes.size(), 0);
+            logm("[INFO] FASTQ scan skipped (0 cluster-unique k-mers in index)");
+        } else {
+            const std::string hsig = sig + "|" + file_sig(o.r1) + "|" + file_sig(o.r2) + (o.no_bonus ? "|single" : "|paired");
+            if (!o.hits_cache.empty() && load_hits(o.hits_cache, hsig, C.genes.size(), hits, nunits)) {
+                logm(sfmt("[INFO] k-mer hits loaded from %s (%s %s scanned before)", o.hits_cache.c_str(), commas(nunits).c_str(),
+                          o.no_bonus ? "reads" : "pairs"));
+            } else {
+                hits = scan_fastq(o, X, C.genes.size(), nunits);
+                logm(sfmt("[INFO] FASTQ scan (%s): %s %s, %.0fs", o.no_bonus ? "single-end" : "paired-end + bonus",
+                          commas(nunits).c_str(), o.no_bonus ? "reads" : "pairs", wall() - ts));
+                if (!o.hits_cache.empty()) save_hits(o.hits_cache, hsig, hits, nunits);
+            }
+        }
     }
 
     // Theta (same operations and order as global_theta.py)

@@ -150,6 +150,14 @@ POJ2878 root（约 3,800 万对 reads，32 线程）1.0.0 实测 329 分钟：
   `ScanBatch::drecs` 直通；`lq quant` 整体较 1.1.1 快约 2.7–3.8 倍（同数据、同线程）。
 - 新增自检：`tests/popsnp_v112_selftest.sh`、`tests/lqmap_v112_selftest_and_bench.sh`。
 
+## 1e. 1.2.0（2026-12-31）：零外部依赖默认比对器、LR+SR 联合等价类 EM、Bootstrap 可辨识度与 1c 错配补偿
+
+- **默认比对器切换为内置 `lqmapper`**：`lq run` 与 `lq quant` 默认使用零外部依赖的内置严格无空位比对器 `lqmapper`（`lqmap` 为兼容别名）；`lq quant` 传入 `-x` 时自动切回 `bowtie2`、传入 `--salmon-index` 时自动切回 `sa`；`LQ_COMPAT_100=1` 自动恢复 `bowtie2`、朴素 EM、完整 `theta` 扫描与 `--lr-mode prior`，保持 1.0.0 逐字节等价。
+- **LR+SR 双模态联合等价类 EM（`src/v120_joint_boot.cpp`）**：`lq lrcount --ec-out` 导出分子去重后的 `#LQ_LREC_V1` 长读等价类表（`LongRead_ECs.tsv`）；`--lr-mode joint`（默认）在簇内剖面联合似然下同时利用短读（乘有效长度）与长读（长度无关）等价类求解共享摩尔比例，单调 MM/SQUAREM-CC 迭代，对跨基因 PacBio/Illumina 捕获偏置免疫且支持双向解开平局。
+- **等价类 Poisson Bootstrap 与 4 级簇可辨识度（`--bootstrap N`）**：对短读（及联合模式下的长读）等价类计数执行确定性 Poisson 重采样，并结合随机初值与相同序列组对称 Dirichlet(1,…,1) 拆分，暴露不可辨识平坦脊，输出 `<sample>.uncertainty.tsv` 与 `<sample>.identifiability.tsv`（`High` / `Moderate` / `Lineage_Only` / `Low` / `NoData`），`-t 1 == -t N` 逐位一致。
+- **错配感知缺失拷贝注入（`--unassembled-copies --unassembled-nm-credit 2`）**：在参考缺失整条谱系且片段携带高置信谱系信号与参考错配（`best_nm >= 1`）时，为虚拟候选 `<cluster>|unassembled_<LINEAGE>` 补偿最多 `N` 个错配，兼顾缺失谱系召回与完整参考极低假阳性。
+- **`theta --skip-scan` 与 `SQUAREM-CC` 收敛加固**：当 `--theta-prior-kmer == 0` 时 `lq run` 自动启用 `theta --skip-scan`（`--kmer-theta` 或 `LQ_COMPAT_100=1` 可强制全扫描）；无簇基因自动跳过扫描；修正 `SQUAREM-CC` 分量容差、单调步接受松弛、低计数真零同工型衰减判定与循环退出前 `tentative` 验证回退保护。
+
 ## 2. 语言：C++17 + OpenMP + zlib
 
 - 速度：C++ 和 Rust 都编译成本地机器码，同样的数据结构速度相同，差别在写法，不在语言。
@@ -226,7 +234,8 @@ src/theta.cpp       theta
 src/run.cpp         quant（单样本一趟）、markers
 src/scan.cpp/.hpp   比对记录 -> 候选与等价类
 src/lineage.cpp/.hpp  k-mer / SNP 血统、PoE、marker 清洗
-src/model.cpp/.hpp  模型、global EM、有效长度、GC、part 文件
+src/model.cpp/.hpp  模型、global EM（SQUAREM-CC）、有效长度、GC、part 文件
+src/v120_joint_boot.cpp/.hpp  1.2.0 联合 LR+SR 等价类 EM、Poisson bootstrap 与 4 级簇可辨识度
 src/em.cpp          em
 src/lqmap.cpp/.hpp  自带比对器（lqmapper / lqmapall）
 src/popcall.cpp     snpdb-pop：原生群体 SNP 建库

@@ -111,13 +111,17 @@ struct Cfg {
     bool msa_snp = false, legacy_lineages = false, text = true, dry = false;
     bool rescue = false;   // 1.1.1 --lineage-rescue
     bool unassembled_copies = false;   // 1.1.1 "1c" --unassembled-copies (mutually exclusive with rescue)
+    int unassembled_nm_credit = 2;     // 1.2.0: mismatch credit for 1c
+    std::string lr_mode = "joint", lr_weight = "1.0";   // 1.2.0: Joint LR+SR EM
+    int bootstrap = 0;                 // 1.2.0: equivalence-class bootstrap replicates (0 = off)
+    std::string boot_seed = "42";
     std::string vcf, pop_samples, phased_fasta, longread;
     std::vector<std::string> sample_lists;
     std::string data_dir = "./data", out_dir = "./results";
-    std::string aligner = "bowtie2", salmon = "salmon";
+    std::string aligner = "lqmapper", salmon = "salmon";
     int max_aln = 200, threads = 16, kmer = 21, lineage_kmer = 31, min_lr_depth = 5;
     std::string shrinkage = "10.0", error_rate = "0.01";
-    bool adaptive = false, no_bonus = false, no_chimeric = false, no_pool = false, gc_bias = false;
+    bool adaptive = false, no_bonus = false, no_chimeric = false, no_pool = false, gc_bias = false, kmer_theta = false;
     std::string em_accel, em_max_iter, em_min_iter, em_tol;   // 1.1.1: empty = the engine's default (squarem / 20000 / 50 / 1e-3)
     std::string nm_weight = "auto", eff_len = "eff", tpm_length;
     std::string pw_spec = "1.0", pw_conf = "0.0", pw_none = "0.0", p_alpha = "0.0", p_floor = "0.001";
@@ -146,8 +150,7 @@ void usage() {
         "  --lineage-rescue        fragments whose Specific lineage is absent from their best candidates go to the candidates of\n"
         "                          that lineage, or to <cluster>|unassembled_<LINEAGE> (copies missing from the reference; 1.1.1; off)\n"
         "  --unassembled-copies    1.1.1 \"1c\": inject each cluster's missing-lineage copies as extra candidates at scan\n"
-        "                          time, weighted by continuous marker posterior (no threshold); mutually exclusive with\n"
-        "                          --lineage-rescue (off)\n"
+        "                          time, weighted by continuous marker posterior (1.2.0: --unassembled-nm-credit N, default 2)\n"
         "  --vcf FILE --gff FILE --sample-lists NAME:file ...   population-VCF SNP route\n"
         "  --pop-samples FILE      native C++ population SNP route (`lq snpdb-pop --mode cds` on --fasta; no BAM)\n"
         "  --snp-clean             drop directional ILS/contradictory population SNPs against --ancestry (1.1.2; off)\n"
@@ -155,7 +158,11 @@ void usage() {
         "  --no-snp-tie-guard      disable 1.1.2 cross-lineage min_nm tie immunity (default: on)\n"
         "  --msa-snp               MSA SNP route on the copies in --fasta;  --phased-fasta FILE: on a separate CDS FASTA\n"
         "  --legacy-lineages       MSA SNP database with the lineage list of LineageQuant 1.0.0 (see snpdb-msa -h)\n"
-        "  --longread BAM          long-read alignments (minimap2 -a -N 50 -p 0.95 to the transcriptome) anchor Theta\n"
+        "  --longread BAM          long-read alignments (minimap2 -a -N 50 -p 0.95 to the transcriptome)\n"
+        "  --lr-mode MODE          1.2.0: joint (default, cluster-profiled LR+SR EC EM) | joint-global | prior (1.1.x)\n"
+        "  --lr-weight X           1.2.0: relative likelihood weight per LR molecule in joint EM (default: 1.0)\n"
+        "  --bootstrap N           1.2.0: equivalence-class Poisson bootstrap replicates + cluster identifiability (0=off)\n"
+        "  --boot-seed S           1.2.0: deterministic RNG seed for --bootstrap (default: 42)\n"
         "\n"
         "input / output\n"
         "  -d, --data-dir DIR      paired FASTQ (<s>_R1.fq.gz / <s>_1.fq.gz / ...) and the shared indexes (./data)\n"
@@ -165,8 +172,9 @@ void usage() {
         "                          lq export), outside the timed quantification\n"
         "\n"
         "alignment\n"
-        "  --aligner bowtie2|lqmapper|lqmap|lqmapall|sa   bowtie2 (default; RSEM settings) | lqmapper/lqmap (built in, strict)\n"
-        "                          | lqmapall (built in, permissive overhang/indel/UTR-boundary) | sa (Salmon selective alignment)\n"
+        "  --aligner lqmapper|lqmap|lqmapall|bowtie2|sa   lqmapper/lqmap (default, built in, strict, zero external deps)\n"
+        "                          | lqmapall (built in, permissive overhang/indel/UTR-boundary) | bowtie2 (RSEM settings)\n"
+        "                          | sa (Salmon selective alignment)\n"
         "  --salmon PATH           salmon for --aligner sa;  --max-alignments N   bowtie2 -k (200)\n"
         "\n"
         "runtime / tuning\n"
@@ -181,7 +189,7 @@ void usage() {
         "EM\n"
         "  --nm-weight auto|off|X  --no-pool-identical   --eff-len off|len|eff|fld (eff)   --gc-bias (1.1.0; off)\n"
         "  --p-weight-specific 1.0 --p-weight-conflict 0.0 --p-weight-none 0.0 --p-alpha 0.0 --p-floor 1e-3\n"
-        "  --theta-prior-lr 1.0    --theta-prior-kmer 0.0  --theta-prior-cap 0.0\n"
+        "  --theta-prior-lr 1.0    --theta-prior-kmer 0.0  --theta-prior-cap 0.0   --kmer-theta (force k-mer Theta scan)\n"
         "  --calibrate-lineage off|auto|force (off)   --calib-min-bucket N (200)   1.1.1 \"1b\", allo only\n"
         "\n"
         "  --dry-run               print the route and exit\n"
@@ -191,6 +199,11 @@ void usage() {
 
 Cfg parse(int argc, char** argv) {
     Cfg c;
+    bool aligner_set = false;
+    {
+        const char* ce = getenv("LQ_COMPAT_100");
+        if (ce && *ce && std::string(ce) != "0") { c.aligner = "bowtie2"; c.lr_mode = "prior"; }
+    }
     auto need = [&](int& i) -> std::string {
         if (i + 1 >= argc) { usage(); die(std::string("missing value for ") + argv[i]); }
         return argv[++i];
@@ -250,6 +263,15 @@ Cfg parse(int argc, char** argv) {
         else if (a == "--no-snp-tie-guard") c.no_snp_tie_guard = true;
         else if (a == "--lineage-rescue") c.rescue = true;
         else if (a == "--unassembled-copies") c.unassembled_copies = true;
+        else if (a == "--unassembled-nm-credit") c.unassembled_nm_credit = integer(a, val());
+        else if (a == "--lr-mode") {
+            c.lr_mode = val();
+            if (c.lr_mode != "joint" && c.lr_mode != "joint-global" && c.lr_mode != "prior")
+                die("--lr-mode must be joint, joint-global or prior");
+        }
+        else if (a == "--lr-weight") c.lr_weight = num(a, val());
+        else if (a == "--bootstrap") c.bootstrap = integer(a, val());
+        else if (a == "--boot-seed") { long long x; if (!py_int(val(), x)) die("--boot-seed: not an integer"); c.boot_seed = std::to_string(x); }
         else if (a == "--vcf") c.vcf = val();
         else if (a == "--pop-samples") c.pop_samples = val();
         else if (a == "--sample-lists") many(i, c.sample_lists);
@@ -261,7 +283,7 @@ Cfg parse(int argc, char** argv) {
         else if (a == "-o" || a == "--out-dir") c.out_dir = val();
         else if (a == "--text") c.text = true;
         else if (a == "--no-text") c.text = false;
-        else if (a == "--aligner") { c.aligner = val(); if (c.aligner != "bowtie2" && c.aligner != "lqmap" && c.aligner != "lqmapper" && c.aligner != "lqmapall" && c.aligner != "sa") die("--aligner must be bowtie2, lqmapper, lqmap, lqmapall or sa"); }
+        else if (a == "--aligner") { c.aligner = val(); aligner_set = true; if (c.aligner != "bowtie2" && c.aligner != "lqmap" && c.aligner != "lqmapper" && c.aligner != "lqmapall" && c.aligner != "sa") die("--aligner must be lqmapper, lqmap, lqmapall, bowtie2 or sa"); }
         else if (a == "--salmon") c.salmon = val();
         else if (a == "--max-alignments") c.max_aln = integer(a, val());
         else if (a == "-t" || a == "--threads") c.threads = integer(a, val());
@@ -269,6 +291,7 @@ Cfg parse(int argc, char** argv) {
         else if (a == "--lineage-kmer") c.lineage_kmer = integer(a, val());
         else if (a == "--shrinkage") c.shrinkage = num(a, val());
         else if (a == "--adaptive-shrinkage") c.adaptive = true;
+        else if (a == "--kmer-theta") c.kmer_theta = true;
         else if (a == "--no-paired-bonus") c.no_bonus = true;
         else if (a == "--min-lr-depth") c.min_lr_depth = integer(a, val());
         else if (a == "--error-rate") c.error_rate = num(a, val());
@@ -364,6 +387,7 @@ Cfg parse(int argc, char** argv) {
     if (c.rescue && c.unassembled_copies)
         die("--lineage-rescue and --unassembled-copies are mutually exclusive (two different mechanisms for the "
             "same idea -- missing reference copies -- meant to be compared, not combined)");
+    (void)aligner_set;
     return c;
 }
 
@@ -555,13 +579,21 @@ int pipeline_main(int argc, char** argv) {
         logm("[INFO] " + std::to_string(samples.size()) + " sample(s): " + s);
     }
 
-    // ---- [R4] long-read prior (both ploidies)
-    std::string lr_prior;
+    // ---- [R4] long-read prior & 1.2.0 equivalence classes (both ploidies)
+    std::string lr_prior, lr_ec;
     if (!c.longread.empty()) {
         lr_prior = data + "/LongRead_Counts.tsv";
-        run_step({exe, "lrcount", "--bam", c.longread, "-o", lr_prior, "--threads", std::to_string(std::min(8, c.threads)),
-                  "--legacy-out", data + "/LongRead_Counts.legacy_idxstats.tsv", "--summary", data + "/LongRead_Counts.summary.tsv"},
-                 "Step 00b - long-read priors", lr_prior + ".done");
+        lr_ec = data + "/LongRead_ECs.tsv";
+        if (!file_exists(lr_prior + ".done") || (c.lr_mode != "prior" && !file_exists(lr_ec))) {
+            run_step({exe, "lrcount", "--bam", c.longread, "-o", lr_prior, "--ec-out", lr_ec,
+                      "--threads", std::to_string(std::min(8, c.threads)),
+                      "--legacy-out", data + "/LongRead_Counts.legacy_idxstats.tsv",
+                      "--summary", data + "/LongRead_Counts.summary.tsv"},
+                     "Step 00b - long-read priors & equivalence classes", lr_ec + ".done");
+            touch_done(lr_prior + ".done");
+        } else {
+            logm("[SKIP] Step 00b - long-read priors & equivalence classes");
+        }
     }
 
     // ---- allo: SNP database
@@ -661,6 +693,12 @@ int pipeline_main(int argc, char** argv) {
         const double ts = wall();
 
         // Step 01 Theta; [R5] the k-mer index is shared by all samples
+        // 1.2.0: skip the unused 21-mer FASTQ scan when --theta-prior-kmer == 0 (default) unless --kmer-theta or LQ_COMPAT_100=1
+        const char* ce_env = getenv("LQ_COMPAT_100");
+        const bool compat100 = (ce_env && *ce_env && std::string(ce_env) != "0");
+        double tp_kmer_v = 0.0;
+        py_float(c.tp_kmer, tp_kmer_v);
+        const bool skip_theta_scan = !compat100 && !c.kmer_theta && tp_kmer_v == 0.0;
         std::string theta = so + "/Global_Theta_Matrix.lqb";
         const std::string theta_txt = so + "/Global_Theta_Matrix.tsv";
         if (!file_exists(theta + ".done") && file_exists(theta_txt + ".done") && file_exists(theta_txt)) {
@@ -670,6 +708,7 @@ int pipeline_main(int argc, char** argv) {
             std::vector<std::string> tc = {exe, "theta", "-c", c.clusters, "-f", c.fasta, "-r1", S.r1, "-r2", S.r2, "-k", std::to_string(c.kmer),
                                            "-t", th, "-o", so, "--shrinkage", c.shrinkage, "--index_dir", data,
                                            "--index-cache", data + "/lqcore_theta.k" + std::to_string(c.kmer) + ".bin", "--py-sum", c.theta_sum, "--binary"};
+            if (skip_theta_scan) tc.push_back("--skip-scan");
             if (!lr_prior.empty()) { tc.push_back("--longread_prior"); tc.push_back(lr_prior); tc.push_back("--min_lr_depth"); tc.push_back(std::to_string(c.min_lr_depth)); }
             if (c.adaptive) tc.push_back("--adaptive_shrinkage");
             if (c.no_bonus) tc.push_back("--no_paired_bonus");
@@ -699,6 +738,12 @@ int pipeline_main(int argc, char** argv) {
             q.insert(q.end(), {"--theta-prior-lr", c.tp_lr, "--theta-prior-kmer", c.tp_kmer, "--theta-prior-cap", c.tp_cap, "--eff-len", c.eff_len,
                                "--p-weight-specific", c.pw_spec, "--p-weight-conflict", c.pw_conf, "--p-weight-none", c.pw_none,
                                "--p-alpha", c.p_alpha, "--p-floor", c.p_floor});
+            if (!lr_ec.empty() && c.lr_mode != "prior")
+                q.insert(q.end(), {"--lr-ec", lr_ec, "--lr-mode", c.lr_mode, "--lr-weight", c.lr_weight});
+            if (c.bootstrap > 0)
+                q.insert(q.end(), {"--bootstrap", std::to_string(c.bootstrap), "--boot-seed", c.boot_seed,
+                                   "--uncertainty-out", so + "/" + S.name + ".uncertainty.tsv",
+                                   "--ident-out", so + "/" + S.name + ".identifiability.tsv"});
             if (allo && c.calibrate_lineage != "off")   // 1.1.1 "1b": meaningless without lineage evidence (auto mode)
                 q.insert(q.end(), {"--calibrate-lineage", c.calibrate_lineage, "--calib-min-bucket", c.calib_min_bucket});
             if (allo) {
@@ -716,7 +761,11 @@ int pipeline_main(int argc, char** argv) {
                 }
                 if (marker_paths.empty() && snp_db.empty()) logm("[WARN] allo but no marker/SNP signal -> W = M . theta (same as auto)");
                 else if (c.rescue) q.push_back("--lineage-rescue");
-                else if (c.unassembled_copies) q.push_back("--unassembled-copies");
+                else if (c.unassembled_copies) {
+                    q.push_back("--unassembled-copies");
+                    q.push_back("--unassembled-nm-credit");
+                    q.push_back(std::to_string(c.unassembled_nm_credit));
+                }
             }
             run_step(q, "Step 00-03 - quant: " + c.aligner + " + lineage + EM (" + S.name + ")", res + ".done");
         }

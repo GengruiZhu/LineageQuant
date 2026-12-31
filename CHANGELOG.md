@@ -4,6 +4,33 @@ All notable changes to LineageQuant are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] — 2026-12-31
+
+### Changed
+- **Zero-external-dependency default aligner (`--aligner lqmapper`)**:
+  - Switched the default aligner of `lq run` and `lq quant` from external `bowtie2` to the built-in strict ungapped aligner `lqmapper` (`lqmap` alias), making pure short-read quantification and native population SNP calling (`lq snpdb-pop`) require **zero external bioinformatics tools**.
+  - Backwards compatibility preserved: passing `-x BT2_INDEX` to `lq quant` without `--aligner` auto-selects `bowtie2`; passing `--salmon-index` auto-selects `sa`; setting `LQ_COMPAT_100=1` restores `bowtie2`, `--em-accel none`, `--max-iter 5000`, full `theta` k-mer scan, and legacy `--lr-mode prior` for byte-for-byte 1.0.0 parity.
+- **Automatic `theta --skip-scan` when `--theta-prior-kmer == 0.0`**:
+  - Added `--skip-scan` to `lq theta` (emits exact uniform `1/k` initial Theta while still incorporating `--longread_prior` if provided) and automatic empty-cluster skipping when no cluster targets exist.
+  - `lq run` enables `--skip-scan` automatically when `--theta-prior-kmer` is `0.0` (the default), avoiding redundant 21-mer FASTQ scans whose output is unused by EM; pass `--kmer-theta` (or `LQ_COMPAT_100=1`) to force the full k-mer scan.
+
+### Added
+- **Joint two-modality LR+SR equivalence-class EM (`src/v120_joint_boot.cpp`, `src/v120_joint_boot.hpp`)**:
+  - `lq lrcount --ec-out LongRead_ECs.tsv` exports molecule-deduplicated long-read equivalence classes in `#LQ_LREC_V1` format (invoked automatically by `lq run --longread`).
+  - `lq run`, `lq quant`, and `lq em` accept `--lr-ec FILE`, `--lr-mode joint|joint-global|prior` (default `joint`), and `--lr-weight X` (default `1.0`).
+  - `joint` (cluster-profiled joint likelihood) decouples short-read effective-length bias from long-read length invariance, stays immune to cross-gene PacBio/Illumina capture bias, and resolves tied multi-copy classes bidirectionally using a monotone MM/SQUAREM-CC solver.
+- **Deterministic equivalence-class Poisson bootstrap & 4-tier cluster identifiability (`--bootstrap N`)**:
+  - Available in `lq run`, `lq quant`, and `lq em` via `--bootstrap N` (default `0`), `--boot-seed S` (default `42`), `--uncertainty-out FILE`, and `--ident-out FILE`.
+  - Resamples SR (and LR when in joint mode) equivalence-class counts via Poisson draws with randomized initializations to expose non-identifiable flat likelihood ridges and symmetric Dirichlet(1,…,1) unpooling of identical-sequence copies.
+  - Emits `<sample>.uncertainty.tsv` (per-target bootstrap mean, SD, 5%/95% CI, dominant probability, unique fragment fraction, identical pool size) and `<sample>.identifiability.tsv` (per-cluster copy/lineage bootstrap TVD, dominant stability, identifiability score, and tier: `High`, `Moderate`, `Lineage_Only`, `Low`, `NoData`). Bit-exact across thread counts (`-t 1 == -t N`).
+- **Mismatch-aware missing-copy injection (`--unassembled-nm-credit N`, default `2`)**:
+  - Enhances `--unassembled-copies` (`1c`): when a cluster is missing a lineage and a fragment carries strong lineage support (`>= --specific-thresh`) with reference mismatches (`best_nm >= 1`), the injected `<cluster>|unassembled_<LINEAGE>` candidate receives up to `N` mismatch credits (`0` restores 1.1.1 behavior), recovering reads from absent divergent lineages without increasing intact-reference false positives.
+- **New automated test suite**: `tests/v120_bootstrap_and_jointlr_selftest.sh` covering `#LQ_LREC_V1`, thread determinism, 4-tier identifiability, length-asymmetry & capture-bias immunity of Joint LR+SR EM, and mismatch-aware `1c`.
+
+### Fixed
+- **Hardened `SQUAREM-CC` convergence (`src/model.cpp`)**:
+  - Aligned connected-component stopping tolerance (`norm_tol`) with `--tol`, relaxed the monotone acceptance slack (`comp_inc`) so SQUAREM extrapolation steps are not needlessly rejected on noisy log-likelihood plateaus, tracked low-count zero-isoform decay (`0.01 < nw <= 1.0` for `fe < 2000`) so truly unexpressed isoforms decay cleanly below `0.01` reads, and added a post-loop verified fallback guard when exiting on a tentative extrapolation step.
+
 ## [1.1.3] — 2026-12-25
 
 ### Performance (Core-Level Optimizations — 100% Bit-Exact to 1.1.2)

@@ -1,6 +1,7 @@
 // lqcore -- model, evidence, parts and the EM solver (port of core/em_global.py)
 #include "model.hpp"
 #include "binio.hpp"
+#include "v120_joint_boot.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -21,9 +22,10 @@ namespace lq {
 // ================================================================== options
 Opts parse_opts(int argc, char** argv, void (*usage)()) {
     Opts a;
+    bool aligner_set = false;
     {   // 1.1.1: the equivalence tests against 1.0.0 run with the EM defaults of 1.0.0; explicit options still win
         const char* c = getenv("LQ_COMPAT_100");
-        if (c && *c && std::string(c) != "0") { a.compat100 = true; a.em_accel = "none"; a.max_iter = 5000; a.lineage_legacy = true; }
+        if (c && *c && std::string(c) != "0") { a.compat100 = true; a.em_accel = "none"; a.max_iter = 5000; a.lineage_legacy = true; a.aligner = "bowtie2"; }
     }
     {   // "1a" (2026-11-30): the lineage factor's own compat switch, independent of the EM compat100 above so the
         // two changes (EM defaults; how a lineage call enters an ambiguous equivalence class) can be turned on and
@@ -76,6 +78,24 @@ Opts parse_opts(int argc, char** argv, void (*usage)()) {
         else if (k == "--no-snp-tie-guard") a.snp_tie_guard = false;
         else if (k == "--lineage-rescue") a.lineage_rescue = true;
         else if (k == "--unassembled-copies") a.unassembled_copies = true;
+        else if (k == "--unassembled-nm-credit") a.unassembled_nm_credit = (int)num(k, val());
+        else if (k == "--lr-ec") a.lr_ec = val();
+        else if (k == "--lr-mode") {
+            a.lr_mode = val();
+            if (a.lr_mode != "joint" && a.lr_mode != "joint-global" && a.lr_mode != "prior")
+                die("--lr-mode must be joint|joint-global|prior, got " + a.lr_mode);
+        }
+        else if (k == "--lr-weight") a.lr_weight = num(k, val());
+        else if (k == "--bootstrap") a.bootstrap = (int)num(k, val());
+        else if (k == "--boot-seed") {
+            std::string sv_s = val();
+            char* endp = nullptr;
+            unsigned long long sv = std::strtoull(sv_s.c_str(), &endp, 10);
+            if (!endp || *endp != '\0') die("--boot-seed must be a non-negative integer: " + sv_s);
+            a.boot_seed = (uint64_t)sv;
+        }
+        else if (k == "--uncertainty-out") a.uncertainty_out = val();
+        else if (k == "--ident-out") a.ident_out = val();
         else if (k == "--max-iter") a.max_iter = (int)num(k, val());
         else if (k == "--min-iter") a.min_iter = (int)num(k, val());
         else if (k == "--tol") a.tol = num(k, val());
@@ -97,7 +117,7 @@ Opts parse_opts(int argc, char** argv, void (*usage)()) {
         else if (k == "--nm-weight") a.nm_weight = val();
         else if (k == "--em-accel") a.em_accel = val();
         else if (k == "--no-pin") a.no_pin = true;
-        else if (k == "--aligner") a.aligner = val();
+        else if (k == "--aligner") { a.aligner = val(); aligner_set = true; }
         else if (k == "--map-k") a.map_k = (int)num(k, val());
         else if (k == "--map-stride") a.map_stride = (int)num(k, val());
         else if (k == "--map-max-extra") a.map_max_extra = (int)num(k, val());
@@ -154,6 +174,11 @@ Opts parse_opts(int argc, char** argv, void (*usage)()) {
         else if (k == "--debug-snp") a.debug_snp = val();
         else a.unknown.push_back(argv[i]);
     }
+    // 1.2.0: default aligner is built-in zero-dependency lqmapper; if caller passed -x or --salmon-index without --aligner, honor it
+    if (!aligner_set) {
+        if (!a.index.empty()) a.aligner = "bowtie2";
+        else if (!a.salmon_index.empty()) a.aligner = "sa";
+    }
     if (a.eff_len != "off" && a.eff_len != "len" && a.eff_len != "eff" && a.eff_len != "fld") die("--eff-len must be off|len|eff|fld");
     if (a.gc_bias && a.eff_len == "off") die("--gc-bias corrects effective lengths: not with --eff-len off");
     if (a.gc_fl_samples < 1 || a.gc_fl_samples > 1000) die("--gc-fl-samples must be 1..1000");
@@ -163,8 +188,11 @@ Opts parse_opts(int argc, char** argv, void (*usage)()) {
         die("--aligner must be bowtie2|lqmapper|lqmap|lqmapall|sa");
     if (a.fld_weight) die("--fld-weight (experimental G5) is not implemented in lqcore; use the Python engine");
     if (a.snp_pick != "best" && a.snp_pick != "most" && a.snp_pick != "first") die("--snp-pick must be best|most|first");
-    if (a.compat100) a.snp_tie_guard = false;
+    if (a.compat100) { a.snp_tie_guard = false; a.unassembled_nm_credit = 0; }
     if (a.snp_clean_diff < 0.0 || a.snp_clean_diff > 1.0) die("--snp-clean-diff must be in [0, 1]");
+    if (a.unassembled_nm_credit < 0 || a.unassembled_nm_credit > 10) die("--unassembled-nm-credit must be in [0, 10]");
+    if (!(a.lr_weight > 0.0)) die("--lr-weight must be > 0");
+    if (a.bootstrap < 0 || a.bootstrap > 2000) die("--bootstrap must be in [0, 2000]");
     if (a.threads < 1) a.threads = 1;
     if (a.lineage_rescue && a.unassembled_copies)
         die("--lineage-rescue and --unassembled-copies are mutually exclusive (two different mechanisms for the "
@@ -1092,15 +1120,25 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
         }
     }
 
-    const bool use_cc_em = (a.em_accel != "none" && !a.compat100 && !getenv("LQ_GLOBAL_EM") && C > 0);
+    // ---- 1.2.0: optional long-read equivalence classes for Joint LR+SR likelihood EM
+    LREvidence lrev;
+    if (!a.lr_ec.empty() && a.lr_mode != "prior") load_lr_ec(a.lr_ec, M, lrev);
+    const bool use_joint_lr = lrev.active() && a.lr_mode != "prior";
+    if (use_joint_lr) {
+        std::fill(prior.begin(), prior.end(), 0.0);
+        logm("[INFO] [1.2.0] Joint LR+SR EM active (--lr-mode " + a.lr_mode + ", --lr-weight " + pyfloat(a.lr_weight) +
+             "): Theta Dirichlet prior disabled to avoid double-counting long reads");
+    }
+
+    const bool use_cc_em = (!use_joint_lr && a.em_accel != "none" && !a.compat100 && !getenv("LQ_GLOBAL_EM") && C > 0);
 
     // ---- target -> entries (increasing entry order)
     std::vector<uint64_t> toff(T + 1, 0);
     for (uint64_t e = 0; e < E; ++e) toff[I[e] + 1]++;
     for (uint32_t t = 0; t < T; ++t) toff[t + 1] += toff[t];
     const std::vector<size_t> tcut = balanced_cuts(T, P, [&](size_t t) { return toff[t] + t; });
-    RawVec<uint32_t> tent(use_cc_em ? 0 : E);
-    if (!use_cc_em) {
+    RawVec<uint32_t> tent((use_cc_em || use_joint_lr) ? 0 : E);
+    if (!use_cc_em && !use_joint_lr) {
         par_blocks(tcut, [&](int, size_t t0, size_t t1) { for (uint64_t k = toff[t0]; k < toff[t1]; ++k) tent[k] = 0; });
         std::vector<uint64_t> fill(toff.begin(), toff.end() - 1);
         for (uint64_t e = 0; e < E; ++e) tent[fill[I[e]]++] = (uint32_t)e;
@@ -1316,7 +1354,9 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
     };
 
     double t_em = wall();
-    std::vector<double> counts(single), anew(T);
+    std::vector<double> counts(single), anew(T), joint_molar(T, 0.0), joint_lr_counts(T, 0.0);
+    double joint_ll = 0.0;
+    bool joint_has_ll = false;
     int it = 0, it_total = 0;
     double rel = 0.0;
     std::vector<char> big(T, 0);
@@ -1328,7 +1368,15 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
         if (!gc_correct()) break;
         n_cycles = n_accept = 0;
     }
-    if (a.em_accel == "none") {
+    if (use_joint_lr) {
+        EmProblem prob;
+        prob.M = &M; prob.a = &a; prob.T = T; prob.C = C;
+        prob.coff = coff.data(); prob.I = I.p.get(); prob.F = F.p.get(); prob.cnt = cnt.p.get();
+        prob.single = single.data(); prob.eff = eff.data(); prob.prior = prior.data();
+        prob.th0 = th0.data(); prob.lrev = &lrev;
+        solve_joint_lr_em(prob, P, alpha, counts, joint_molar, joint_lr_counts, anew, big,
+                          it, rel, joint_ll, joint_has_ll);
+    } else if (a.em_accel == "none") {
         double dummy = 0;
         for (it = 1; it <= a.max_iter; ++it) {
             rel = step(alpha.data(), anew.data(), counts.data(), big.data(), false, dummy);
@@ -1344,7 +1392,11 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
         auto tr = [&](double x) { return logsp ? std::log(x) : x; };
         const double stepmax0 = 1.0, mstep = 4.0;
         const double giant_tol = a.tol;
-        const double norm_tol  = std::min(a.tol, 1e-4);
+        const double norm_tol  = a.tol;
+        const int    low_iter_cap = 2000;   // keep decaying 0.01<nw<=1.0 targets until <0.01 or fe>=2000
+        auto cc_conv = [&](int fe_cur, double rb, double rlo, double tol_v) -> bool {
+            return fe_cur >= a.min_iter && rb < tol_v && (fe_cur >= low_iter_cap || rlo < tol_v);
+        };
 
         // Trivial targets (0 classes): exact closed-form in 0 iterations
         for (uint32_t t = 0; t < T; ++t) {
@@ -1409,8 +1461,8 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
             }
             const auto ltcut = balanced_cuts(nT, P, [&](size_t t) { return ltoff[t] + t; });
             const auto lccut = balanced_cuts(nC, P, [&](size_t c) { return lcoff[c] + c; });
-            std::vector<double> lae(nT), lrpart(P);
-            auto lstep = [&](const double* ain, double* aout, double* cout, char* bigf, bool want_obj, double& obj) -> double {
+            std::vector<double> lae(nT), lrpart(P), lrpart_lo(P);
+            auto lstep = [&](const double* ain, double* aout, double* cout, char* bigf, bool want_obj, double& obj, double& r_lo_out) -> double {
                 par_blocks(ltcut, [&](int, size_t t0, size_t t1) { for (size_t t = t0; t < t1; ++t) lae[t] = ain[t] / leff[t]; });
                 par_blocks(lccut, [&](int, size_t c0, size_t c1) {
                     for (size_t c = c0; c < c1; ++c) {
@@ -1423,7 +1475,7 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                     }
                 });
                 par_blocks(ltcut, [&](int p, size_t t0, size_t t1) {
-                    double r = 0.0;
+                    double r = 0.0, rlo = 0.0;
                     for (size_t t = t0; t < t1; ++t) {
                         double acc = 0.0;
                         for (uint64_t k = ltoff[t]; k < ltoff[t + 1]; ++k) acc += lw[ltent[k]];
@@ -1434,13 +1486,22 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                             double x = std::fabs(nw - ain[t]) / nw;
                             if (x > r) r = x;
                             bigf[t] = 1;
-                        } else bigf[t] = 0;
+                        } else {
+                            if (nw > 0.01) {
+                                double x = std::fabs(nw - ain[t]) / nw;
+                                if (x > rlo) rlo = x;
+                            }
+                            bigf[t] = 0;
+                        }
                         aout[t] = nw;
                     }
                     lrpart[p] = r;
+                    lrpart_lo[p] = rlo;
                 });
-                double r = 0.0;
+                double r = 0.0, rlo = 0.0;
                 for (double x : lrpart) r = std::max(r, x);
+                for (double x : lrpart_lo) rlo = std::max(rlo, x);
+                r_lo_out = rlo;
                 if (want_obj) {
                     double s_cl = det_sum(nC, [&](size_t c) { return lclog[c]; });
                     double s_si = det_sum(nT, [&](size_t t) { double n = lsingle[t] + lprior[t]; return n > 0 ? n * std::log(lae[t]) : 0.0; });
@@ -1453,27 +1514,27 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
 
             std::vector<double> p1(nT), p2(nT), pe(nT), pn(nT), c1(nT), c2(nT), cn(nT), lcnt_out(nT), prev(nT), fb(nT), fbc(nT), fbprev(nT);
             std::vector<char> b1(nT), b2(nT), bn(nT), fbb(nT), lbig(nT, 0);
-            const double comp_inc = std::max(1e-6, 1e-10 * lntot);
-            double lrel = 0, fbrel = 0, l_ref = -INFINITY, st_t = 1, stepmax = stepmax0;
+            const double comp_inc = std::min(1.0, std::max(1e-3, 1e-3 * lntot));
+            double lrel = 0, lrel_lo = 0, fbrel = 0, fbrel_lo = 0, l_ref = -INFINITY, st_t = 1, stepmax = stepmax0;
             bool tentative = false;
             int fe = 0;
             long long lc_cyc = 0, lc_acc = 0;
             while (fe < a.max_iter) {
-                double l0 = 0, l1 = 0, le = 0;
-                double r1 = lstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, l0); ++fe;
+                double l0 = 0, l1 = 0, le = 0, r1_lo = 0, r2_lo = 0, rn_lo = 0;
+                double r1 = lstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, l0, r1_lo); ++fe;
                 if (tentative) {
                     tentative = false;
                     if (!(l0 >= l_ref - comp_inc)) {
                         if (st_t == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
-                        lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel;
+                        lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel; lrel_lo = fbrel_lo;
                         --lc_acc;
-                        if (fe >= a.min_iter && lrel < giant_tol) break;
+                        if (cc_conv(fe, lrel, lrel_lo, giant_tol)) break;
                         continue;
                     }
                     if (st_t == stepmax) stepmax = mstep * stepmax;
                 }
-                if ((fe >= a.min_iter && r1 < giant_tol) || fe >= a.max_iter) { prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = r1; break; }
-                double r2 = lstep(p1.data(), p2.data(), c2.data(), b2.data(), true, l1); ++fe;
+                if (cc_conv(fe, r1, r1_lo, giant_tol) || fe >= a.max_iter) { prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = r1; lrel_lo = r1_lo; break; }
+                double r2 = lstep(p1.data(), p2.data(), c2.data(), b2.data(), true, l1, r2_lo); ++fe;
                 ++lc_cyc;
                 auto ok = [&](size_t t) { return lalp[t] > 0 && p1[t] > 0 && p2[t] > 0; };
                 double sr2 = det_sum(nT, [&](size_t t) { if (!ok(t)) return 0.0; double q = tr(p1[t]) - tr(lalp[t]); return q * q; });
@@ -1481,7 +1542,7 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                 double st = sv2 > 0 ? std::sqrt(sr2 / sv2) : 1.0;
                 st = std::max(1.0, std::min(stepmax, st));
                 bool ext = false;
-                if (std::fabs(st - 1.0) > 0.01 && fe < a.max_iter && !(fe + 1 >= a.min_iter && r2 < giant_tol)) {
+                if (std::fabs(st - 1.0) > 0.01 && fe < a.max_iter && !cc_conv(fe + 1, r2, r2_lo, giant_tol)) {
                     bool fin = true;
                     par_blocks(ltcut, [&](int, size_t t0, size_t t1) {
                         for (size_t t = t0; t < t1; ++t) {
@@ -1493,18 +1554,28 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                     });
                     for (size_t t = 0; t < nT && fin; ++t) fin = std::isfinite(pe[t]);
                     if (fin) {
-                        double rn = lstep(pe.data(), pn.data(), cn.data(), bn.data(), false, le); ++fe;
-                        fb.swap(p2); fbc.swap(c2); fbb.swap(b2); fbprev = p1; fbrel = r2;
-                        prev = pe; lalp.swap(pn); lcnt_out.swap(cn); lbig.swap(bn); lrel = rn;
+                        double rn = lstep(pe.data(), pn.data(), cn.data(), bn.data(), false, le, rn_lo); ++fe;
+                        fb.swap(p2); fbc.swap(c2); fbb.swap(b2); fbprev = p1; fbrel = r2; fbrel_lo = r2_lo;
+                        prev = pe; lalp.swap(pn); lcnt_out.swap(cn); lbig.swap(bn); lrel = rn; lrel_lo = rn_lo;
                         l_ref = l0; st_t = st; tentative = true; ext = true; ++lc_acc;
                     } else if (st == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
                 }
                 if (!ext) {
-                    prev = p1; lalp.swap(p2); lcnt_out.swap(c2); lbig.swap(b2); lrel = r2;
+                    prev = p1; lalp.swap(p2); lcnt_out.swap(c2); lbig.swap(b2); lrel = r2; lrel_lo = r2_lo;
                     if (st == stepmax && std::fabs(st - 1.0) > 0.01) stepmax = mstep * stepmax;
                     else if (std::fabs(st - 1.0) <= 0.01) stepmax = std::max(stepmax, mstep * stepmax0);
                 }
-                if (!tentative && fe >= a.min_iter && lrel < giant_tol) break;
+                if (!tentative && cc_conv(fe, lrel, lrel_lo, giant_tol)) break;
+            }
+            if (tentative) {
+                double lchk = 0.0, rchk_lo = 0.0;
+                double rchk = lstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, lchk, rchk_lo);
+                if (!(lchk >= l_ref - comp_inc)) {
+                    lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel;
+                    --lc_acc;
+                } else {
+                    prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = rchk;
+                }
             }
             for (size_t lt = 0; lt < nT; ++lt) {
                 const uint32_t gt = cp.tlist[lt];
@@ -1568,7 +1639,7 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                 b1.resize(nT); b2.resize(nT); bn.resize(nT); fbb.resize(nT); lbig.assign(nT, 0);
 
                 // Fused single-pass E+M step: zero w[E], zero tent[E], L1-resident!
-                auto fstep = [&](const double* ain, double* aout, double* cout, char* bigf, bool want_obj, double& obj) -> double {
+                auto fstep = [&](const double* ain, double* aout, double* cout, char* bigf, bool want_obj, double& obj, double& r_lo_out) -> double {
                     for (size_t t = 0; t < nT; ++t) {
                         lae[t] = ain[t] / leff[t];
                         cout[t] = lsingle[t];
@@ -1585,16 +1656,23 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                         for (uint32_t e = b; e < e2; ++e) cout[pI[e]] += lae[pI[e]] * pF[e] * scale;
                         if (want_obj) s_cl += lcnt[c] * std::log(d);
                     }
-                    double r = 0.0;
+                    double r = 0.0, rlo = 0.0;
                     for (size_t t = 0; t < nT; ++t) {
                         const double nw = cout[t] + lprior[t];
                         if (nw > 1.0) {
                             const double x = std::fabs(nw - ain[t]) / nw;
                             if (x > r) r = x;
                             bigf[t] = 1;
-                        } else bigf[t] = 0;
+                        } else {
+                            if (nw > 0.01) {
+                                const double x = std::fabs(nw - ain[t]) / nw;
+                                if (x > rlo) rlo = x;
+                            }
+                            bigf[t] = 0;
+                        }
                         aout[t] = nw;
                     }
+                    r_lo_out = rlo;
                     if (want_obj) {
                         double s_si = 0.0, z = 0.0;
                         for (size_t t = 0; t < nT; ++t) {
@@ -1608,27 +1686,27 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                     return r;
                 };
 
-                const double comp_inc = std::max(1e-6, 1e-10 * lntot);
-                double lrel = 0.0, fbrel = 0.0, l_ref = -INFINITY, st_t = 1.0, stepmax = stepmax0;
+                const double comp_inc = std::min(1.0, std::max(1e-3, 1e-3 * lntot));
+                double lrel = 0.0, lrel_lo = 0.0, fbrel = 0.0, fbrel_lo = 0.0, l_ref = -INFINITY, st_t = 1.0, stepmax = stepmax0;
                 bool tentative = false;
                 int fe = 0;
                 long long lc_cyc = 0, lc_acc = 0;
                 while (fe < a.max_iter) {
-                    double l0 = 0.0, l1 = 0.0, le = 0.0;
-                    const double r1 = fstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, l0); ++fe;
+                    double l0 = 0.0, l1 = 0.0, le = 0.0, r1_lo = 0.0, r2_lo = 0.0, rn_lo = 0.0;
+                    const double r1 = fstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, l0, r1_lo); ++fe;
                     if (tentative) {
                         tentative = false;
                         if (!(l0 >= l_ref - comp_inc)) {
                             if (st_t == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
-                            lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel;
+                            lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel; lrel_lo = fbrel_lo;
                             --lc_acc;
-                            if (fe >= a.min_iter && lrel < norm_tol) break;
+                            if (cc_conv(fe, lrel, lrel_lo, norm_tol)) break;
                             continue;
                         }
                         if (st_t == stepmax) stepmax = mstep * stepmax;
                     }
-                    if ((fe >= a.min_iter && r1 < norm_tol) || fe >= a.max_iter) { prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = r1; break; }
-                    const double r2 = fstep(p1.data(), p2.data(), c2.data(), b2.data(), true, l1); ++fe;
+                    if (cc_conv(fe, r1, r1_lo, norm_tol) || fe >= a.max_iter) { prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = r1; lrel_lo = r1_lo; break; }
+                    const double r2 = fstep(p1.data(), p2.data(), c2.data(), b2.data(), true, l1, r2_lo); ++fe;
                     ++lc_cyc;
                     double sr2 = 0.0, sv2 = 0.0;
                     for (size_t t = 0; t < nT; ++t) {
@@ -1641,7 +1719,7 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                     double st = sv2 > 0.0 ? std::sqrt(sr2 / sv2) : 1.0;
                     st = std::max(1.0, std::min(stepmax, st));
                     bool ext = false;
-                    if (std::fabs(st - 1.0) > 0.01 && fe < a.max_iter && !(fe + 1 >= a.min_iter && r2 < norm_tol)) {
+                    if (std::fabs(st - 1.0) > 0.01 && fe < a.max_iter && !cc_conv(fe + 1, r2, r2_lo, norm_tol)) {
                         bool fin = true;
                         for (size_t t = 0; t < nT; ++t) {
                             if (!(lalp[t] > 0.0 && p1[t] > 0.0 && p2[t] > 0.0)) { pe[t] = p2[t]; continue; }
@@ -1651,18 +1729,28 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
                             if (!std::isfinite(pe[t])) { fin = false; break; }
                         }
                         if (fin) {
-                            const double rn = fstep(pe.data(), pn.data(), cn.data(), bn.data(), false, le); ++fe;
-                            fb.swap(p2); fbc.swap(c2); fbb.swap(b2); fbprev = p1; fbrel = r2;
-                            prev = pe; lalp.swap(pn); lcnt_out.swap(cn); lbig.swap(bn); lrel = rn;
+                            const double rn = fstep(pe.data(), pn.data(), cn.data(), bn.data(), false, le, rn_lo); ++fe;
+                            fb.swap(p2); fbc.swap(c2); fbb.swap(b2); fbprev = p1; fbrel = r2; fbrel_lo = r2_lo;
+                            prev = pe; lalp.swap(pn); lcnt_out.swap(cn); lbig.swap(bn); lrel = rn; lrel_lo = rn_lo;
                             l_ref = l0; st_t = st; tentative = true; ext = true; ++lc_acc;
                         } else if (st == stepmax) stepmax = std::max(stepmax0, stepmax / mstep);
                     }
                     if (!ext) {
-                        prev = p1; lalp.swap(p2); lcnt_out.swap(c2); lbig.swap(b2); lrel = r2;
+                        prev = p1; lalp.swap(p2); lcnt_out.swap(c2); lbig.swap(b2); lrel = r2; lrel_lo = r2_lo;
                         if (st == stepmax && std::fabs(st - 1.0) > 0.01) stepmax = mstep * stepmax;
                         else if (std::fabs(st - 1.0) <= 0.01) stepmax = std::max(stepmax, mstep * stepmax0);
                     }
-                    if (!tentative && fe >= a.min_iter && lrel < norm_tol) break;
+                    if (!tentative && cc_conv(fe, lrel, lrel_lo, norm_tol)) break;
+                }
+                if (tentative) {
+                    double lchk = 0.0, rchk_lo = 0.0;
+                    const double rchk = fstep(lalp.data(), p1.data(), c1.data(), b1.data(), true, lchk, rchk_lo);
+                    if (!(lchk >= l_ref - comp_inc)) {
+                        lalp.swap(fb); lcnt_out.swap(fbc); lbig.swap(fbb); prev.swap(fbprev); lrel = fbrel;
+                        --lc_acc;
+                    } else {
+                        prev = lalp; lalp.swap(p1); lcnt_out.swap(c1); lbig.swap(b1); lrel = rchk;
+                    }
                 }
                 for (size_t lt = 0; lt < nT; ++lt) {
                     const uint32_t gt = cp.tlist[lt];
@@ -1756,6 +1844,16 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
             }
             if (!tentative && fe >= a.min_iter && rel < a.tol) break;
         }
+        if (tentative) {
+            double lchk = 0.0;
+            double rchk = step(alpha.data(), p1.data(), c1.data(), b1.data(), true, lchk);
+            if (!(lchk >= l_ref - inc)) {
+                alpha.swap(fb); counts.swap(fbc); big.swap(fbb); prev.swap(fbprev); rel = fbrel;
+                --n_accept;
+            } else {
+                prev = alpha; alpha.swap(p1); counts.swap(c1); big.swap(b1); rel = rchk;
+            }
+        }
         it = fe;
         anew = prev;
         logm(sfmt("[INFO] EM acceleration: SQUAREM (%s, monotone) | %lld cycles, %lld extrapolations kept, %d EM steps",
@@ -1768,7 +1866,11 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
     // theta0 prior counted as extra fragments). One extra E/M evaluation on scratch buffers; the estimate is unchanged.
     double loglik = 0.0;
     bool has_ll = false;
-    if (!a.compat100) {
+    if (use_joint_lr) {
+        loglik = joint_ll;
+        has_ll = joint_has_ll;
+        if (has_ll) logm(sfmt("[INFO] Joint LR+SR EM log-likelihood of the estimate: %.4f (two-modality, up to a constant)", loglik));
+    } else if (!a.compat100) {
         if (clog.size() != C) clog.assign(C, 0.0);
         par_blocks(tcut, [&](int, size_t t0, size_t t1) { for (size_t t = t0; t < t1; ++t) ae[t] = alpha[t] / eff[t]; });
         if (C) {
@@ -1816,20 +1918,25 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
     for (uint32_t r : M.pool_reps) {
         auto& ms = M.POOLG[r];
         double vc = counts[r] / (double)ms.size(), va = alpha[r] / (double)ms.size();
-        for (uint32_t m : ms) { counts[m] = vc; alpha[m] = va; }
+        double vm = joint_molar[r] / (double)ms.size(), vl = joint_lr_counts[r] / (double)ms.size();
+        for (uint32_t m : ms) {
+            counts[m] = vc; alpha[m] = va;
+            if (use_joint_lr) { joint_molar[m] = vm; joint_lr_counts[m] = vl; }
+        }
     }
     std::vector<double> fin(T, 1.0);
     if (M.n_al) {
         // 1.1.1: unassembled-copy targets of --lineage-rescue (has_cl, not is_al) count in their cluster's shares
         auto in_cl = [&](uint32_t t) { return M.is_al[t] || (M.has_cl[t] && M.cl_int[t] != NOCL); };
-        std::vector<double> Sx(NC, 0.0), Sn(NC, 0.0), S0(NC, 0.0);
+        std::vector<double> Sx(NC, 0.0), Sn(NC, 0.0), Slr(NC, 0.0), S0(NC, 0.0);
         std::vector<char> has(NC, 0), noev(NC, 0);
         for (uint32_t t = 0; t < T; ++t) {
             if (!in_cl(t)) continue;
             const uint32_t j = M.cl_int[t];
             has[j] = 1;
-            Sx[j] += alpha[t];
+            Sx[j] += use_joint_lr ? joint_molar[t] : alpha[t];
             Sn[j] += counts[t];
+            if (use_joint_lr) Slr[j] += joint_lr_counts[t];
             if (M.is_al[t]) S0[j] += th0[t];
         }
         // 1.1.1: a cluster with less than one assigned fragment has no evidence for its shares: its alpha is the vanishing
@@ -1838,16 +1945,25 @@ void solve_em(const Model& M, Evidence& ev, const Opts& a, double T0) {
         long long n_noev = 0;
         if (!a.compat100)
             for (size_t j = 0; j < NC; ++j)
-                if (has[j] && Sn[j] < 1.0) { noev[j] = 1; ++n_noev; }
+                if (has[j] && Sn[j] < 1.0 && (!use_joint_lr || Slr[j] < 1.0)) { noev[j] = 1; ++n_noev; }
         for (uint32_t t = 0; t < T; ++t) {
             if (!in_cl(t)) continue;
             const uint32_t j = M.cl_int[t];
             if (noev[j]) { fin[t] = (M.is_al[t] && S0[j] > 0) ? th0[t] / S0[j] : 0.0; continue; }
             double z = Sx[j];
-            fin[t] = z > 0 ? alpha[t] / std::max(z, 1e-300) : 0.0;
+            double num_v = use_joint_lr ? joint_molar[t] : alpha[t];
+            fin[t] = z > 0 ? num_v / std::max(z, 1e-300) : 0.0;
         }
         if (!a.compat100)
             logm("[INFO] clusters with < 1 assigned fragment: " + commas(n_noev) + " -> Final_Theta = Initial_Theta (normalised)");
+    }
+    if (a.bootstrap > 0) {
+        EmProblem prob;
+        prob.M = &M; prob.a = &a; prob.T = T; prob.C = C;
+        prob.coff = coff.data(); prob.I = I.p.get(); prob.F = F.p.get(); prob.cnt = cnt.p.get();
+        prob.single = single.data(); prob.eff = eff.data(); prob.prior = prior.data();
+        prob.th0 = th0.data(); prob.lrev = use_joint_lr ? &lrev : nullptr;
+        run_bootstrap_and_ident(prob, P, counts, fin, joint_lr_counts);
     }
     ResultBin R;
     R.iter = it;

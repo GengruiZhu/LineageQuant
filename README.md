@@ -2,9 +2,9 @@
 
 **Haplotype-resolved expression quantification for polyploid genomes**
 
-[![Version 1.1.3](https://img.shields.io/badge/version-1.1.3-orange)](CHANGELOG.md)
+[![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-orange)](CHANGELOG.md)
 [![License: Non-Commercial Research](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
-[![C++17](https://img.shields.io/badge/C%2B%2B17-one%20executable-blue)](docs/ENGINE.md)
+[![C++17](https://img.shields.io/badge/C%2B%2B17-zero%20external%20deps-blue)](docs/ENGINE.md)
 
 LineageQuant quantifies **subgenome / allele-copy expression** in polyploids. It is
 an expression *quantifier*, not a read classifier: every homoeologous or allelic
@@ -17,18 +17,20 @@ quantification and lineage-specific k-mer marker construction into a single
 **auto-routing** program: you declare the ploidy type and supply whatever inputs
 you have, and the pipeline runs the matching steps.
 
-> **LineageQuant 1.1.3 is a single C++17 executable** (`lq`, long name `lineagequant`; no Python, no pip).
+> **LineageQuant 1.2.0 is a single self-contained C++17 executable** (`lq`, long name `lineagequant`; no Python, no pip, **zero external tool dependencies for default short-read quantification and native population SNP calling**).
 > With `LQ_COMPAT_100=1`, every step reproduces LineageQuant 1.0.0 byte for byte (`tests/run_all.sh`).
-> The quantification writes compact binary per-sample results (`.lqres`, `.lqb`); the 1.0.0 text files are
+> Quantification writes compact binary per-sample results (`.lqres`, `.lqb`); the 1.0.0 text files are
 > exported automatically after each sample outside the timed quantification (`--no-text`: binary only), and
 > the cohort expression matrix is assembled by `lq matrix`.
-> Highlights since 1.1.0: `--eff-len fld`, `--gc-bias`, `--marker-clean`, `matrix --tpm-length eff` (1.1.0);
+> Highlights through 1.2.0: `--eff-len fld`, `--gc-bias`, `--marker-clean`, `matrix --tpm-length eff` (1.1.0);
 > SQUAREM default EM, `--lineage-rescue`, `--unassembled-copies`, `--calibrate-lineage` (1.1.1);
-> dual built-in aligners (`--aligner lqmapper` strict / `lqmapall` permissive), native C++ population SNP
-> caller & database builder (`lq snpdb-pop`, default `--mode cds` + whole-genome `--mode genome`),
-> `snpdb-vcf` minus-strand complementation, directional `--snp-clean`, and cross-lineage tie immunity (1.1.2);
-> core-level runtime-dispatched AVX2/SSE4.2 SIMD, two-stage software prefetching, zero-allocation marker/FASTQ
-> hot paths, and async parallel `lq snpdb-pop` engine with 100% bit-exact parity (1.1.3).
+> dual built-in aligners (`lqmapper` strict / `lqmapall` permissive), native C++ population SNP
+> caller & database builder (`lq snpdb-pop`, `--mode cds` + whole-genome `--mode genome`),
+> `snpdb-vcf` minus-strand complementation, directional `--snp-clean`, cross-lineage tie immunity (1.1.2);
+> runtime-dispatched AVX2/SSE4.2 SIMD, two-stage prefetching, zero-allocation hot paths, connected-component `SQUAREM-CC` EM (1.1.3);
+> **zero-dependency default `--aligner lqmapper`**, **joint two-modality LR+SR equivalence-class EM** (`--lr-mode joint|joint-global|prior`),
+> **deterministic equivalence-class Poisson bootstrap uncertainty & 4-tier cluster identifiability** (`--bootstrap`),
+> **mismatch-aware missing-copy injection** (`--unassembled-nm-credit 2`), **automatic `theta --skip-scan`**, and hardened `SQUAREM-CC` convergence (1.2.0).
 > See [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -103,8 +105,15 @@ reference they do not improve the result, so no marker route is switched on by d
 
 ### Long reads are an enhancement, not a route
 
-A long-read BAM (`--longread`) anchors the Theta prior with physical counts
-(01_hybrid). Without long reads the k-mer Theta engine is used.
+A long-read BAM (`--longread`) contributes molecule-deduplicated long-read
+equivalence classes (`LongRead_ECs.tsv`, `#LQ_LREC_V1`) directly into the
+**joint two-modality LR+SR equivalence-class EM** (`--lr-mode joint`, default in
+1.2.0) in addition to per-copy molecule counts (`LongRead_Counts.tsv`). Cluster-profiled
+joint likelihood decouples short-read effective-length bias from long-read length
+invariance, remains immune to cross-gene PacBio/Illumina capture bias, and resolves
+tied multi-copy classes bidirectionally. Pass `--lr-mode prior` (or `LQ_COMPAT_100=1`)
+to use the legacy 1.1.x Dirichlet prior only. Without long reads, pure short-read
+quantification runs directly.
 
 ---
 
@@ -112,21 +121,23 @@ A long-read BAM (`--longread`) anchors the Theta prior with physical counts
 
 ```
 reference preparation (once, shared by all samples; skipped when done)
-   ├── bowtie2 / Salmon / lqmap index of the transcriptome
-   ├── [allo] SNP database        snpdb-pop (native C++) | snpdb-vcf (VCF) | snpdb-msa (MAFFT)
+   ├── lqmap.k21.bin (default, built in) | optional bowtie2 / Salmon index
+   ├── [allo] SNP database        snpdb-pop (native C++, zero deps) | snpdb-vcf (VCF) | snpdb-msa (MAFFT)
    ├── [allo] lineage markers     extract-transcripts (gffread) + build-markers (KMC) | --markers
-   └── [long reads] Step 00b      lrcount: molecules per allele copy
+   └── [long reads] Step 00b      lrcount: per-copy counts + molecule-deduplicated LongRead_ECs.tsv
 
 per sample
-   ├── Step 01     theta    per-copy prior (EM start values)            -> Global_Theta_Matrix.lqb
-   └── Step 00-03  quant    one pass, no BAM:                            -> <sample>.lqres
-         bowtie2 -k 200 (RSEM settings) | lqmapper / lqmap (built in, strict)
-         | lqmapall (built in, permissive) | sa (Salmon)
+   ├── Step 01     theta    per-copy prior (auto --skip-scan when --theta-prior-kmer=0; -> Global_Theta_Matrix.lqb)
+   └── Step 00-03  quant    one pass, no BAM:                                          -> <sample>.lqres
+         lqmapper / lqmap (default, built in, strict, zero external deps)
+         | lqmapall (built in, permissive) | bowtie2 -k 200 (optional) | sa (Salmon, optional)
            → candidates + mismatch counts per fragment
            → [allo] ancestor k-mer + SNP (population / MSA) lineage probabilities → PoE
-           → global EM over all genes: SQUAREM (default), effective length, mismatch-count
-             weighting, identical-sequence pooling (opt-in: --eff-len fld, --gc-bias,
-             --lineage-rescue / --unassembled-copies, --calibrate-lineage)
+           → global EM over all genes: SQUAREM-CC (default), effective length, mismatch-count
+             weighting, identical-sequence pooling, optional joint LR+SR EC EM (--lr-mode joint),
+             optional Poisson bootstrap & 4-tier cluster identifiability (--bootstrap N)
+             (opt-in: --eff-len fld, --gc-bias, --lineage-rescue / --unassembled-copies,
+             --calibrate-lineage)
 
 afterwards (not part of the run)
    └── matrix       genome-wide RawReads + TPM matrix                   -> LineageQuant_Final_Merged_TPM.tsv
@@ -139,44 +150,60 @@ completed step.
 
 ## How reads are assigned
 
-**Alignment (Step 00).** By default reads are aligned to the transcriptome with
-bowtie2 using RSEM's settings — end-to-end, ungapped, `--mp 1,1 --score-min
-L,0,-0.1 -I 1 -X 1000 --no-mixed --no-discordant -k 200` — with ambiguous
-reference bases not penalised (`--np 0 --n-ceil L,0,0.5`). This reports every
-equally good copy of a fragment and also near-optimal ones. `quant` reads bowtie2's
-output as it is produced (nothing is sorted or written). HISAT2 (the pre-1.0
-aligner, available in 1.0.0) returns only a subset of equally good alignments: in
-our benchmarks it reported a single, wrong copy for 0.01–0.6% of fragments, and
-those reads accumulated on lowly expressed copies next to highly expressed
-homoeologues or paralogues — an error no EM can repair. `--aligner lqmapper` (alias `lqmap`: built-in strict ungapped aligner using the same
-rules and direct in-process candidate streaming), `--aligner lqmapall` (built-in
-permissive aligner sharing the same `lqmap.k21.bin` index, adding 5′/3′ overhang
-soft-clipping, ±3 bp banded indels, and missing-UTR boundary mate rescue for draft or
-CDS-only transcriptomes), and `--aligner sa` (Salmon proposes candidates, LineageQuant
-re-verifies them) are faster alternatives.
+**Alignment (Step 00).** By default (since 1.2.0), reads are aligned in-process
+with the built-in **`--aligner lqmapper`** (alias `lqmap`, zero external
+dependencies). `lqmapper` implements the exact RSEM/bowtie2 end-to-end ungapped
+alignment semantics — concordant FR pairs (`1–1000 bp`), per-mate mismatch limit
+`floor(0.1 * L)`, ambiguous `N` bases unpenalised, exhaustive candidate reporting
+within `best + 3` mismatches — and streams candidates directly in binary form
+into the equivalence-class scanner with no intermediate SAM/BAM or external
+process overhead (`tests/compare_map.sh` verifies 100% candidate identity against
+an independent exhaustive ungapped aligner). Alternative aligners are available
+on demand:
+
+- **`--aligner lqmapall`** (built in, zero external dependencies, shares the same
+  `lqmap.k21.bin` index): permissive mode for draft, CDS-only, or UTR-incomplete
+  transcriptomes, adding 5′/3′ overhang soft-clipping, ±3 bp banded indels, and
+  missing-UTR boundary mate rescue.
+- **`--aligner bowtie2`** (optional external tool; restored as default under
+  `LQ_COMPAT_100=1`): RSEM settings (`--mp 1,1 --score-min L,0,-0.1 -I 1 -X 1000
+  --no-mixed --no-discordant -k 200 --np 0 --n-ceil L,0,0.5`), streamed directly
+  with no sorting or BAM.
+- **`--aligner sa`** (optional external Salmon): Salmon selective alignment
+  proposes candidates which LineageQuant re-verifies ungapped.
 
 **EM (Step 03, global engine).**
 
 - One EM over read equivalence classes of **all** genes — allele copies and
-  single-copy genes alike. Each fragment carries total weight 1, so reads shared
-  between clusters or between a cluster and a single-copy gene are never counted
-  twice.
+  single-copy genes alike — decomposed into mathematically independent connected
+  components (`SQUAREM-CC`, deterministic across thread counts). Each fragment
+  carries total weight 1, so reads shared between clusters or between a cluster
+  and a single-copy gene are never counted twice.
 - **Mismatch-count weighting** (`--nm-weight auto`): when the candidates of a
   fragment differ in mismatch count, each extra mismatch multiplies the
   likelihood by λ = (p/3)/(1−p), with the error rate p estimated from the best
-  alignments. This is what lets the near-optimal alignments reported by bowtie2
-  be used correctly.
+  alignments.
 - **Effective length** (`--eff-len eff`): E-step weight = θ / (L − mean fragment
-  length + 1). `--eff-len fld` (1.1.0) uses the mean of the observed fragment-length
-  distribution truncated at L (kallisto / Salmon). `--gc-bias` (1.1.0) rescales each
+  length + 1). `--eff-len fld` uses the mean of the observed fragment-length
+  distribution truncated at L (kallisto / Salmon). `--gc-bias` rescales each
   effective length by the expected sampling weight of the target's fragments under a
   fragment-GC model learned from the sample (Salmon's foreground / background model).
 - **Identical-sequence pooling**: genes whose transcripts are identical in
   sequence cannot be distinguished by any read; they are estimated as one target
   and split evenly.
-- Theta priors from Step 01 give the starting values; long-read anchored clusters
-  also contribute a Dirichlet prior; in allopolyploids, per-read lineage
-  probabilities multiply the likelihood (`--p-weight-*`).
+- **Joint LR+SR equivalence-class EM** (`--longread` / `--lr-ec`, `--lr-mode joint`):
+  jointly maximizes the two-modality log-likelihood over SR and molecule-deduplicated
+  LR equivalence classes using a monotone MM/SQUAREM solver, decoupling SR effective
+  lengths from LR length invariance and remaining immune to cross-gene capture bias.
+- **Bootstrap uncertainty & cluster identifiability** (`--bootstrap N`):
+  deterministic equivalence-class Poisson bootstrap with randomized restarts and
+  Dirichlet(1,…,1) unpooling of identical copies, reporting per-target credible
+  intervals (`.uncertainty.tsv`) and per-cluster 4-tier identifiability
+  (`High`, `Moderate`, `Lineage_Only`, `Low`, `NoData` in `.identifiability.tsv`).
+- In allopolyploids, per-read lineage probabilities multiply the likelihood
+  (`--p-weight-*`), with optional `--lineage-rescue` (within-ancestor partial copy
+  loss), `--unassembled-copies` with mismatch credit (`--unassembled-nm-credit 2`,
+  whole-lineage absence), and online `--calibrate-lineage`.
 
 ---
 
@@ -185,48 +212,52 @@ re-verifies them) are faster alternatives.
 ```bash
 git clone https://github.com/GengruiZhu/LineageQuant.git
 cd LineageQuant
-conda env create -f environment.yml      # external tools + compiler (or install them yourself)
-conda activate lineagequant
-bash build.sh                            # seconds; GCC >= 7 (or clang >= 6) and zlib
+bash build.sh                            # seconds; only GCC >= 7 (or clang >= 6) and zlib needed
 export PATH=$PWD/bin:$PATH
 
-lq version                     # lq 1.1.3
+lq version                     # lq 1.2.0
 lq run --help
 ```
+
+No conda environment or external bioinformatics tools are required for default
+short-read quantification (`--aligner lqmapper` / `lqmapall`), pre-built marker
+or population VCF inputs, or native population SNP calling (`lq snpdb-pop`).
+For optional routes that invoke external tools (`--ancestor`, `--msa-snp`,
+`--longread`, `--aligner bowtie2|sa`), install them via `conda env create -f environment.yml`
+or your package manager.
 
 `build.sh` installs `bin/lq.<time>`, `bin/lineagequant.<time>` and `bin/lqcore.<time>` (three copies of one program)
 and switches the links `bin/lq` / `bin/lineagequant` / `bin/lqcore` to them atomically; older builds are kept (overwriting a binary that runs on
 another node of a network file system crashes it there). `make && make install PREFIX=$HOME/.local` also works.
-On a cluster, build on a login node of the cluster itself: a binary built on a newer system may need a newer
-glibc than the compute nodes have.
+On a cluster, build on the target cluster architecture (matching the compute nodes' glibc), or use the static release binary.
 
 **Prebuilt binary** (nothing to compile): the [GitHub release](https://github.com/GengruiZhu/LineageQuant/releases/latest)
 has a fully static build (`bash build.sh --static`: no glibc, libstdc++ or zlib needed at run time; any x86-64 Linux
-with kernel ≥ 3.2 and a CPU with SSE4.2/POPCNT, i.e. any x86-64 server CPU since about 2009). The external tools
-still come from `environment.yml` or your own installation.
+with kernel ≥ 3.2 and a CPU with SSE4.2/POPCNT, i.e. any x86-64 server CPU since about 2009, with runtime AVX2
+dispatch on newer CPUs).
 
 ```bash
-tar xzf lq-1.1.3-linux-x86_64-static.tar.gz       # lq, lineagequant, lqcore (hard links of one file), LICENSE, CHANGELOG.md
-export PATH=$PWD/lq-1.1.3-linux-x86_64-static:$PATH
-lq version                                         # lq 1.1.3
+tar xzf lq-1.2.0-linux-x86_64-static.tar.gz       # lq, lineagequant, lqcore (hard links of one file), LICENSE, CHANGELOG.md
+export PATH=$PWD/lq-1.2.0-linux-x86_64-static:$PATH
+lq version                                         # lq 1.2.0
 ```
 
 `lq` is the command; `lineagequant` is the same with the long name. `lqcore` is the same program under the engine
 name of 0.x / 1.0.0 scripts: `lqcore run` runs one sample (= `lq quant`), `lq run` runs the pipeline. Everything
 else is the same under all three names.
 
-External tools, by route (`lq run` checks the ones it needs and names any that are missing):
+Optional external tools (only checked when the corresponding opt-in route is requested):
 
-| Tool | Needed for |
+| Tool | Needed only for (opt-in) |
 |---|---|
-| bowtie2 ≥ 2.4 | `--aligner bowtie2` (default) |
+| bowtie2 ≥ 2.4 | `--aligner bowtie2` (or `LQ_COMPAT_100=1`) |
 | salmon | `--aligner sa` |
-| kmc + kmc_tools, gffread | `--ancestor` (marker build) |
+| kmc + kmc_tools, gffread | `--ancestor` (de novo marker build) |
 | mafft | `--msa-snp` / `--phased-fasta` |
 | samtools | `--longread` (reading the BAM) |
-| minimap2 | making the long-read BAM |
+| minimap2 | creating the long-read BAM |
 
-`--aligner lqmapper` / `lqmap` / `lqmapall` and `lq snpdb-pop` need **no external tools**.
+Default `--aligner lqmapper` / `lqmap` / `lqmapall`, `lq snpdb-pop` (`--pop-samples`), `lq snpdb-vcf`, `--markers`, and `--bootstrap` require **zero external tools**.
 
 ---
 
@@ -354,7 +385,9 @@ Per sample (`<out-dir>/<sample>/`):
 | `Global_Theta_Matrix.lqb` | binary per-copy Theta priors |
 | `EM_Final_Expression.tsv` (`EM_Final_Hybrid.tsv` with long reads) | text of the EM: `ClusterID, AlleleID, Ancestry, Initial_Theta, EM_Allocated_Reads, Final_Theta, EM_Iter, EM_LogLik`; single-copy genes have `ClusterID = ORPHAN` |
 | `<sample>.idxstats.tsv`, `<sample>.efflen.tsv`, `Global_Theta_Matrix.tsv` | text of the per-reference counts (samtools idxstats format), effective lengths (`Target, Length, EffectiveLength, GC_Factor`) and Theta |
-| `<sample>.bowtie2.log` / `.salmon.log` | aligner summary |
+| `<sample>.uncertainty.tsv` | (when `--bootstrap N > 0`) per-target bootstrap mean/SD/90% CI for allocated reads & Theta, dominant probability, unique fragment fraction, identical pool size |
+| `<sample>.identifiability.tsv` | (when `--bootstrap N > 0`) per-cluster copy/lineage bootstrap TVD, dominant stability, identifiability score, and 4-tier confidence class (`High`, `Moderate`, `Lineage_Only`, `Low`, `NoData`) |
+| `<sample>.bowtie2.log` / `.salmon.log` | aligner summary (only for optional `--aligner bowtie2` / `sa`) |
 | `aligner.txt` | aligner used for this sample directory |
 
 The quantification writes only the binary files; the text files (the files of 1.0.0, byte for byte) are
@@ -512,15 +545,16 @@ Options: `--map-k 21`, `--map-stride 8`, `--map-max-extra 3`, `--map-max-occ 400
 #### `lq theta`, `lq quant`, `lq em` — Modular quantification & multi-node chunking
 
 ```bash
-# Step 01: per-copy Theta prior
+# Step 01: per-copy Theta prior (add --skip-scan for instant uniform init when --theta-prior-kmer=0)
 lq theta -c clusters.tsv -f mRNA.fa -r1 S_1.fq.gz -r2 S_2.fq.gz \
   -k 21 -t 16 -o results/S --index_dir data --index-cache data/lqcore_theta.k21.bin --binary
 
-# Single-sample quantification (supports bowtie2 / lqmapper / lqmapall / sa / --sam-in)
-lq quant --r1 S_1.fq.gz --r2 S_2.fq.gz --aligner lqmapper --map-cache data/lqmap.k21.bin \
+# Single-sample quantification (default built-in lqmapper; supports joint LR+SR EM & bootstrap)
+lq quant --r1 S_1.fq.gz --r2 S_2.fq.gz --map-cache data/lqmap.k21.bin \
   --fasta mRNA.fa -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --target-ids targets.txt \
   --markers A:A.fa --markers D:D.fa --marker-clean --snp-db SNP_DB.lq.tsv --snp-clean \
-  --lineage-rescue --threads 16 -o results/S/S.lqres
+  --lr-ec data/LongRead_ECs.tsv --lr-mode joint --bootstrap 30 \
+  --threads 16 -o results/S/S.lqres
 
 # Multi-node chunking (read equivalence classes are additive)
 lq quant ... --chunk 1/4 --part-out S.part1   # repeat for i = 1..4 on separate nodes
@@ -531,7 +565,7 @@ lq em -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --fasta mRNA.fa \
 #### `lq lrpick` / `lq lrcount`, `lq extract-transcripts`, `lq matrix`, `lq export`
 
 ```bash
-lq lrcount --bam longreads.bam -o LongRead_Counts.tsv --threads 8
+lq lrcount --bam longreads.bam -o LongRead_Counts.tsv --ec-out LongRead_ECs.tsv --threads 8
 lq extract-transcripts --fasta ancA.fa --gff ancA.gff --workdir work --out A_tx.fa --id-prefix A
 lq matrix -r results -o orphans.tsv [--tpm-length full|eff] [--mode em|idxstats]
 lq export results/S/S.lqres -o results/S --name S
@@ -552,23 +586,35 @@ Core
 --em-tol X                      convergence threshold on largest relative change (default 1e-3)
 
 Alignment
---aligner {bowtie2,lqmapper,lqmap,lqmapall,sa}
-                                bowtie2 (default, RSEM settings) | lqmapper/lqmap (built-in, strict)
+--aligner {lqmapper,lqmap,lqmapall,bowtie2,sa}
+                                lqmapper/lqmap (default since 1.2.0, built-in, strict, zero external deps)
                                 | lqmapall (built-in, permissive overhang/indel/UTR-boundary)
-                                | sa (Salmon selective alignment)
+                                | bowtie2 (optional, RSEM settings; default under LQ_COMPAT_100=1)
+                                | sa (optional, Salmon selective alignment)
 --max-alignments N              bowtie2 -k alignments per fragment (default 200)
 --salmon PATH                   salmon executable for --aligner sa
 
-EM
+EM, Joint LR+SR & Bootstrap Uncertainty
 --nm-weight {auto,off,λ}        mismatch-count weighting (default auto)
 --eff-len {eff,fld,len,off}     effective-length correction (default eff; fld = truncated FLD mean)
 --gc-bias                       fragment GC-bias correction of effective lengths (off)
 --no-pool-identical             do not pool identical-sequence genes
 --p-weight-specific/-conflict/-none, --p-alpha, --p-floor   lineage-probability weighting
 --theta-prior-lr/-kmer/-cap     Dirichlet prior from Theta (long-read anchored clusters)
+--lr-mode {joint,joint-global,prior}
+                                (1.2.0) long-read integration mode: joint (default, cluster-profiled LR+SR
+                                equivalence-class EM) | joint-global | prior (1.1.x Dirichlet prior only)
+--lr-weight X                   (1.2.0) relative likelihood weight per LR molecule in joint EM (default 1.0)
+--lr-ec FILE                    (`lq quant` / `lq em`) path to #LQ_LREC_V1 long-read EC table (`lq lrcount --ec-out`)
+--bootstrap N                   (1.2.0) equivalence-class Poisson bootstrap replicates + 4-tier cluster
+                                identifiability (default 0 = off; deterministic across thread counts)
+--boot-seed S                   (1.2.0) RNG seed for --bootstrap (default 42)
+--uncertainty-out / --ident-out (`lq quant` / `lq em`) custom paths for bootstrap TSV outputs
 
 Theta & lineage routes
 --kmer N                        Theta k-mer length (default 21)
+--kmer-theta                    (1.2.0) force full k-mer Theta FASTQ scan even when --theta-prior-kmer=0
+                                (by default `lq run` passes `theta --skip-scan` when --theta-prior-kmer=0)
 --lineage-kmer N                lineage marker k-mer length (default 31)
 --shrinkage F                   Theta shrinkage (default 10.0); --adaptive-shrinkage
 --no-paired-bonus               disable paired-end bonus in Theta
@@ -586,6 +632,8 @@ Theta & lineage routes
                                 lineage copies or <cluster>|unassembled_<LINEAGE> (off)
 --unassembled-copies            inject missing-lineage copies as virtual candidates at scan time using
                                 continuous lineage posterior (mutually exclusive with --lineage-rescue; off)
+--unassembled-nm-credit N       (1.2.0) mismatch credit (default 2; 0 = 1.1.1) for --unassembled-copies when
+                                best_nm >= 1 and posterior >= --specific-thresh
 --calibrate-lineage {off,auto,force}  empirical lineage-factor calibration from uniquely aligned fragments
 --calib-min-bucket N            min unique fragments per calibration bucket (default 200)
 
@@ -603,16 +651,14 @@ still parse.
 
 ## Run time and resources
 
-- bowtie2's output is consumed as it is produced, with no sorting, no BAM and no
-  per-read probability tables. POJ2878 root (~38 M read pairs, 32 threads): 6 h 05 m with
-  the 1.0.0 Python engine, 1 h 04 m with the C++ engine (bowtie2); a POJ tissue with
-  `--aligner lqmap --em-accel squarem` takes 15–30 min and ~11 GB.
-- Human transcriptome (~200,000 transcripts, 40 M read pairs, `--aligner lqmap --em-accel squarem`): about
-  2 min per sample, 3.5 GB.
-- bowtie2 with `-k 200` dominates the run time with the default aligner; `--aligner lqmap`
-  applies the same alignment rules several times faster.
-- The per-sample outputs are a few MB of binary; the expression matrix is not part of the run
-  (as kallisto and Salmon write per-sample estimates and leave the matrix to the user).
+- Default quantification (`--aligner lqmapper`, `SQUAREM-CC` EM, automatic `theta --skip-scan`)
+  streams alignments directly into the equivalence-class scanner in a single pass with no sorting,
+  no BAM files, and no per-read probability tables.
+- The `lqmap.k21.bin` transcriptome index is built once in `--data-dir` and reused across all samples.
+- Per-sample binary outputs (`.lqres`, `.lqb`) are a few MB; the cohort expression matrix is assembled
+  afterwards by `lq matrix`.
+- For large cohorts or distributed compute clusters, `lq quant --chunk i/N --part-out` splits a single
+  sample across independent nodes and `lq em --parts` merges the additive equivalence-class evidence.
 
 ---
 
@@ -690,8 +736,9 @@ Details are in the accompanying manuscript.
 
 ## Troubleshooting
 
-- **`tool 'bowtie2' not on PATH`** — activate the conda environment, or install
-  with `conda install -c bioconda "bowtie2>=2.4"` (or use `--aligner lqmap`).
+- **`tool 'bowtie2' not on PATH`** — only occurs if you explicitly pass `--aligner bowtie2`
+  (or `LQ_COMPAT_100=1`). Use the zero-dependency default (`--aligner lqmapper`), or install
+  bowtie2 (`conda install -c bioconda "bowtie2>=2.4"`).
 - **`GLIBC_2.xx not found`** — build on the machine (cluster) where it will run: `bash build.sh`, or use the
   static binary of the GitHub release.
 - **`this output directory was aligned with ...`** — the directory comes from a run

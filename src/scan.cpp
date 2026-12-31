@@ -382,11 +382,23 @@ void scan_batches(const ScanProducer& produce, const ScanPrepare& prepare, const
                     }
                     if (one_cl && uci != NOCL) {
                         const double uniform = 1.0 / (double)L;
+                        int new_best = best;
                         for (size_t l = 0; l < L; ++l) {
                             const uint32_t vt = M.cl_unassembled[(size_t)uci * L + l];
                             if (vt == NOCL || pv[l] <= uniform) continue;   // lineage present, or no better-than-chance signal
-                            ents.push_back({vt, best, 0});
+                            // 1.2.0 mismatch-aware 1c: if the surviving wrong-lineage copy has >= 1 mismatch (best >= 1)
+                            // AND this fragment carries strong missing-lineage support (pv[l] >= spec_thresh), credit up
+                            // to --unassembled-nm-credit mismatches so high-expressed surviving copies cannot crush a
+                            // low-expressed missing copy to 0. When best == 0 (perfect match to surviving copy), credit
+                            // is 0 -> preserves 0.000% false rescue on intact controls and 1.1.1 selftest contract.
+                            const int credit = (NMW && best >= 1 && o.unassembled_nm_credit > 0 && pv[l] >= o.spec_thresh)
+                                                   ? std::min(best, o.unassembled_nm_credit)
+                                                   : 0;
+                            const int vt_nm = best - credit;
+                            ents.push_back({vt, vt_nm, 0});
+                            if (vt_nm < new_best) new_best = vt_nm;
                         }
+                        if (NMW) best = new_best;
                     }
                 }
                 // 1.1.1: P(candidate's lineage); 1/L only for a target with no lineage in the ancestry table

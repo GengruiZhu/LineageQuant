@@ -1,4 +1,4 @@
-# LineageQuant 使用说明（v1.1.3）
+# LineageQuant 使用说明（v1.2.0）
 
 多倍体亚基因组 / 等位拷贝表达定量软件。作者：Yi Chen, Gengrui Zhu
 
@@ -32,9 +32,7 @@ LineageQuant 定量多倍体里"每个亚基因组 / 等位拷贝"的表达量�
 
 ### 1.1.0 与 1.0.0 的区别
 
-- **只有一个 C++ 程序**：命令是 `lq`（全名 `lineagequant` 也能用，两者完全相同；`bash build.sh` 编译，十几秒）。没有 Python、没有 pip，
-  不再需要 numpy / pandas / Biopython / pysam / cyvcf2。外部工具照旧调用（bowtie2 或 salmon、KMC、gffread、
-  MAFFT，长读长时 samtools）。`bin/lqcore` 也是同一个程序，旧脚本里的 `lqcore run`（单个样本）照常可用。
+- **只有一个 C++ 程序，默认零外部工具依赖**：命令是 `lq`（全名 `lineagequant` 也能用，两者完全相同；`bash build.sh` 编译，十几秒）。没有 Python、没有 pip，不再需要 numpy / pandas / Biopython / pysam / cyvcf2。**1.2.0 起默认短读定量（`--aligner lqmapper`）与原生群体 SNP 建库（`lq snpdb-pop`）完全零外部生信依赖**；仅在显式选用可选路线时才需外部工具（`--aligner bowtie2`/`sa`、`--ancestor` 用 KMC+gffread、`--msa-snp` 用 MAFFT、`--longread` 用 samtools）。`bin/lqcore` 也是同一个程序，旧脚本里的 `lqcore run`（单个样本）照常可用。
 - **默认参数下结果与 1.0.0 相同**：`tests/run_all.sh` 把每一步都和 1.0.0 的 Python 逐字节对比——EM 36 组配置、
   谱系整条链和分块、Theta 36 组配置、长读计数 80 组、建库各步（normalize-clusters、extract-transcripts、
   build-markers 三种模式、snpdb-msa、snpdb-vcf）、表达矩阵、整条流程 4 条路线。刻意的不同只有两处（见第 8 节）。
@@ -44,8 +42,7 @@ LineageQuant 定量多倍体里"每个亚基因组 / 等位拷贝"的表达量�
   事后也可以用 `lq export` 转。
 - **表达矩阵不在流程里**：`lq run` 跑到每个样本的 EM 为止（kallisto、Salmon 也是这样），
   全基因组矩阵之后用 `lq matrix` 生成，与 1.0.0 的 Step 04 输出同一个文件。
-- **快得多**：POJ2878 root（约 3,800 万对 reads，32 线程）1.0.0 Python 引擎 6 小时，1.1.0 约 1 小时；
-  用 `--aligner lqmap --em-accel squarem` 一个 POJ 组织 15–30 分钟。
+- **定量方式更高效**：内置严格无空位比对器 `lqmapper`、连通分量 `SQUAREM-CC` 与自动 `theta --skip-scan`（当 `--theta-prior-kmer=0`）使常规短读定量单趟流式完成，不写 BAM、不写逐 read 概率表；大样本亦支持 `--chunk i/N` 跨节点并行。
 - **新增、默认关闭的选项**：`--eff-len fld`、`--gc-bias`、`--marker-clean`、`matrix --tpm-length eff`（1.1.0）；`--lineage-rescue`、`--unassembled-copies`（1.1.1）；
 - **v1.1.2 核心升级**：
   - **自带比对器双模式**：`--aligner lqmapper`（兼容别名 `lqmap`，严格端到端无空位；**高多倍体默认推荐**）与 `--aligner lqmapall`（宽松模式，支持末端悬垂软截断、±3 bp 小缺失/插入、缺失 UTR 边界配对挽救；仅建议在草图/仅含 CDS/UTR 截断严重时使用），共享同一索引缓存。
@@ -57,59 +54,57 @@ LineageQuant 定量多倍体里"每个亚基因组 / 等位拷贝"的表达量�
   - **连通分量独立 SQUAREM EM（`SQUAREM-CC`）**：将等价类图拆分为数学上完全独立的连通分量，正常分量在 L1/L2 缓存内单遍融合 E+M 独立收敛（消除难收敛簇拖累全基因组陪跑与跨核同步屏障），超大分量自动多线程并行，`-t 1 == -t N` 确定性且收敛到同一全局极大似然解（`LQ_COMPAT_100=1` / `LQ_GLOBAL_EM=1` 保留全局迭代）。
   - **定量核心零堆分配、O(1) 转录本查表与内存级并行**：消除 `LineageEngine::eval` 与 `FqStream` 热循环内每条读段的堆分配，`MapIndex::tid_of` 改用 1,024 bp 桶 O(1) 查表，并为 `MarkerIndex` / `MapIndex`（含 `mm1` 重播种）加入批量两级软件预取。
 
-### 定量方式（沿用 1.0.0）
+- **v1.2.0 核心升级**：
+  - **默认零外部依赖比对器**：`lq run` 与 `lq quant` 默认使用内置严格无空位比对器 `--aligner lqmapper`（别名 `lqmap`），常规短读定量与原生群体 SNP 建库（`lq snpdb-pop`）不再依赖任何外部工具；`LQ_COMPAT_100=1` 仍自动回退 `bowtie2`、朴素 EM、完整 `theta` 扫描与 `--lr-mode prior`，保证与 1.0.0 逐字节等价。
+  - **LR+SR 双模态联合等价类 EM（`--lr-mode joint` 默认）**：`lq lrcount --ec-out LongRead_ECs.tsv` 导出分子去重后的 `#LQ_LREC_V1` 长读等价类；`joint` 模式（簇内剖面联合似然）分离短读有效长度与长读长度无关特性、免疫跨基因 PacBio/Illumina 捕获偏置并双向解开多拷贝平局（`--lr-mode prior` 可退回 1.1.x Dirichlet 先验）。
+  - **确定性等价类 Poisson Bootstrap 与 4 级簇可辨识度（`--bootstrap N`）**：输出 `<sample>.uncertainty.tsv`（每拷贝均值/标准差/90% 置信区间/优势拷贝概率）与 `<sample>.identifiability.tsv`（按 `High` / `Moderate` / `Lineage_Only` / `Low` / `NoData` 分级），`-t 1 == -t N` 逐位一致。
+  - **错配感知缺失拷贝注入（`--unassembled-copies --unassembled-nm-credit 2`）**：高置信谱系信号叠加参考错配时给予虚拟缺失拷贝最多 `N` 个错配补偿（默认 `2`；`0` 为 1.1.1 行为），显著提升整条谱系缺失场景的召回率同时保持完整参考极低假阳性。
+  - **自动 `theta --skip-scan` 与 `SQUAREM-CC` 收敛加固**：当 `--theta-prior-kmer=0`（默认）时 `lq run` 自动跳过无用的 21-mer FASTQ 扫描（可用 `--kmer-theta` 强制开启）；无簇基因自动跳过扫描；加固 `SQUAREM-CC` 容差、真零同工型衰减及退出前单调验证保护。
 
-- **Step 00 比对**：默认用 bowtie2，参数与 RSEM 默认相同（端到端、不开空位、`--mp 1,1`、
-  `--score-min L,0,-0.1`、只保留成对一致的比对、每个片段最多 200 个比对位置），参考序列中的
-  N 不罚分（`--np 0 --n-ceil L,0,0.5`）。它会把同样好的拷贝全部报出来，也报出稍差的位置。
-  bowtie2 的输出边产生边读，不排序、不写 BAM、不写逐 read 的概率表。
-  `--aligner lqmap`（自带比对器，规则相同）和 `--aligner sa`（Salmon 提候选、再按同样规则验证）更快。
-- **Step 03 EM（global 引擎）**：全部基因（等位拷贝与单拷贝基因）一起做 EM，每个片段总权重为 1，
-  不会重复计数；有效长度校正；候选比对按错配数加权（每多一个错配，似然乘以 λ = (p/3)/(1−p)，
-  p 由最佳比对的错配率估计）；序列完全相同的基因合并估计、收敛后平分。
+### 定量方式
+
+- **Step 00 比对**：默认采用内置严格无空位比对器 `--aligner lqmapper`（零外部依赖，与 RSEM 的 bowtie2 规则完全一致：端到端、不开空位、每 mate 错配上限 `floor(0.1 L)`、参考 `N` 不罚分、一致配对 `1–1000 bp`、保留最优 `+3` 错配内的全部候选，直接二进制流式送入扫描，无 SAM/BAM 开销）。也可选 `--aligner lqmapall`（草图/仅 CDS 宽松模式）、`--aligner bowtie2`（外部 bowtie2 `-k 200`）或 `--aligner sa`（Salmon 提候选再无空位校验）。
+- **Step 03 EM（global 引擎，默认 `SQUAREM-CC`）**：全部基因（等位拷贝与单拷贝基因）一起按连通分量做全局 EM，每个片段总权重为 1，不会重复计数；有效长度校正（`--eff-len eff|fld` 与可选 `--gc-bias`）；候选比对按错配数加权（每多一个错配，似然乘以 λ = (p/3)/(1−p)，p 由最佳比对错配率估计）；序列完全相同的基因合并估计、收敛后平分；提供 `--longread` 时默认启用 LR+SR 联合等价类 EM（`--lr-mode joint`）。
 
 ---
 
 ## 1. 安装
 
 ```bash
-cd /path/to/LineageQuant_v1.1.2       # 解压后的目录（里面有 build.sh、src/、tests/）
-conda env create -f environment.yml   # 外部工具 + 编译器（推荐；也可以自己装）
-conda activate lineagequant
-bash build.sh                         # 编译 -> bin/lq、bin/lineagequant、bin/lqcore（同一程序；需要 GCC >= 7 和 zlib）
+cd /path/to/LineageQuant_v1.2.0       # 解压后的目录（里面有 build.sh、src/、tests/）
+bash build.sh                         # 编译 -> bin/lq、bin/lineagequant、bin/lqcore（同一程序；仅需 GCC >= 7 和 zlib）
 export PATH=$PWD/bin:$PATH            # 写进 ~/.bashrc 或作业脚本
 
-lq version                  # 应输出: lq 1.1.2
+lq version                  # 应输出: lq 1.2.0
 lq run --help
 ```
 
-**集群上一定要在集群自己的登录节点上编译**：在别的（更新的）系统上编出来的程序，计算节点会报
-`GLIBC_2.xx not found`。`build.sh` 把新程序装成 `bin/lq.<时间>`、`bin/lineagequant.<时间>`、`bin/lqcore.<时间>`（同一程序的三份拷贝），再原子地把
+默认短读定量（`--aligner lqmapper` / `lqmapall`）、预建 marker、群体 VCF 与原生群体 SNP 建库（`lq snpdb-pop`）**无需安装任何 conda 环境或外部生信工具**；仅当使用可选外部工具路线（`--ancestor`、`--msa-snp`、`--longread`、`--aligner bowtie2|sa`）时再按需安装（或 `conda env create -f environment.yml`）。
+
+**集群编译注意**：请在与计算节点架构及 glibc 匹配的环境（如集群计算节点或同版本系统）中编译，或直接使用 GitHub release 的完全静态包（避免 `GLIBC_2.xx not found`）。`build.sh` 把新程序装成 `bin/lq.<时间>`、`bin/lineagequant.<时间>`、`bin/lqcore.<时间>`（同一程序的三份拷贝），再原子地把
 `bin/lq`、`bin/lineagequant`、`bin/lqcore` 三个链接指过去，旧版本保留（网络文件系统上删掉或覆盖正在别的节点运行的程序，
 那边会直接崩）。也可以 `make && make install PREFIX=$HOME/.local`。
 
 别人怎么装（两种方式，结果相同）：
 
-- **从源码编译**（上面这样）：需要 GCC ≥ 7 和 zlib，十几秒。
-- **直接下载编好的程序**：GitHub release 里的 `lq-1.1.2-linux-x86_64-static.tar.gz`（`bash build.sh --static`
+- **从源码编译**（上面这样）：仅需要 GCC ≥ 7 和 zlib，十几秒。
+- **直接下载编好的程序**：GitHub release 里的 `lq-1.2.0-linux-x86_64-static.tar.gz`（`bash build.sh --static`
   编出来的完全静态程序，不依赖 glibc / libstdc++ / zlib；x86-64 Linux、内核 ≥ 3.2、CPU 支持 SSE4.2/POPCNT
-  ——2009 年以后的 x86-64 服务器 CPU 都满足）。解压后里面是 `lq`、`lineagequant`、`lqcore`（同一文件的硬链接）：
-  `tar xzf lq-1.1.2-linux-x86_64-static.tar.gz && export PATH=$PWD/lq-1.1.2-linux-x86_64-static:$PATH`。
-  外部工具仍按下表自己装（或 `conda env create -f environment.yml`）。
+  并自动运行时分发 AVX2）。解压后里面是 `lq`、`lineagequant`、`lqcore`（同一文件的硬链接）：
+  `tar xzf lq-1.2.0-linux-x86_64-static.tar.gz && export PATH=$PWD/lq-1.2.0-linux-x86_64-static:$PATH`。
 
-外部工具（按路线需要；`lq run` 会检查本次路线要用的工具，缺哪个就报哪个，例如
-`[FATAL] tool 'bowtie2' not on PATH`）：
+可选外部工具（仅当显式启用对应路线时才检查）：
 
-| 工具 | 什么时候需要 |
+| 工具 | 仅在选用以下路线时需要 |
 |---|---|
-| bowtie2 ≥ 2.4 | `--aligner bowtie2`（默认） |
+| bowtie2 ≥ 2.4 | `--aligner bowtie2`（或 `LQ_COMPAT_100=1`） |
 | salmon | `--aligner sa` |
-| kmc + kmc_tools、gffread | `--ancestor`（建 marker） |
+| kmc + kmc_tools、gffread | `--ancestor`（从头建 marker） |
 | mafft | `--msa-snp` / `--phased-fasta` |
 | samtools | `--longread`（读长读 BAM） |
 | minimap2 | 生成长读 BAM |
 
-`--aligner lqmapper` / `lqmap` / `lqmapall` 以及 `lq snpdb-pop` **不需要任何外部工具**。
+默认 `--aligner lqmapper` / `lqmap` / `lqmapall`、`lq snpdb-pop`（`--pop-samples`）、`lq snpdb-vcf`、`--markers` 与 `--bootstrap` **完全零外部工具依赖**。
 
 建等位簇的工具（GraphAllele / AlleleFinder / jcvi 等）不在依赖里。自己产出等位簇后，用
 `lq normalize-clusters` 标准化（见第 6 节）。
@@ -137,10 +132,10 @@ lq run --fasta mRNA.fa --clusters clusters.tsv --ancestry ancestry.tsv --target-
 应输出类似：
 
 ```
-[LineageQuant 1.1.2] resolved route:
+[LineageQuant 1.2.0] resolved route:
 ploidy: allo
-  alignment: bowtie2 (RSEM settings, N not penalised, <= 200 alignments/fragment), streamed into quant, no BAM
-  engine: /path/to/LineageQuant_v1.1.2/bin/lq.20261207_160918
+  alignment: lqmapper (built in, strict: exact k-mer seeds, ungapped mismatch count, concordant pairs, candidates within best + 3 mismatches)
+  engine: /path/to/LineageQuant_v1.2.0/bin/lq.<timestamp> | EM: default
   EM: global over all genes | eff-len=eff | mismatch weighting=auto | identical-sequence pooling=on
   outputs: <sample>/Global_Theta_Matrix.lqb, <sample>/<sample>.lqres + the 1.0.0 text files (written after each sample, not timed)
   lineage routes: ancestor k-mer (2 lineages, 2 progenitor sample(s))
@@ -282,11 +277,13 @@ lq em -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --fasta mRNA.fa --par
 | `--snp-clean` / `--snp-clean-diff X` | （1.1.2，默认关 / 默认阈值 `0.2`）对照 `--ancestry` 过滤群体 SNP 中方向矛盾/ILS 位点（`AF_other - AF_own < diff`）及 `0.5` 回退位点 |
 | `--no-snp-tie-guard` | （1.1.2，默认开）关闭跨谱系 `min_nm` 平局免疫（保守区多拷贝等错配打平时抑制 SNP 偏置；`LQ_COMPAT_100=1` 下自动关闭） |
 | `--lineage-rescue` | （1.1.1，默认关）Specific 血统不在最佳比对候选中的片段，改派至该血统候选或 `<cluster>\|unassembled_<LINEAGE>` |
-| `--unassembled-copies` | （1.1.1，默认关）扫描期以连续血统后验为每簇缺失血统注入虚拟候选（与 `--lineage-rescue` 互斥） |
+| `--unassembled-copies` / `--unassembled-nm-credit N` | （1.1.1 / 1.2.0，默认关 / 默认 `2`）扫描期以连续血统后验为每簇缺失血统注入虚拟候选（与 `--lineage-rescue` 互斥）；1.2.0 在高置信谱系信号且 `best_nm >= 1` 时补偿最多 `N` 个错配（`0` 为 1.1.1 行为） |
 | `--calibrate-lineage {off,auto,force}` / `--calib-min-bucket N` | （1.1.1，默认 `off` / `200`）用本样本唯一比对片段在线校准血统混淆矩阵（支持 `--aligner lqmapper/lqmap/lqmapall` 与 `--sam-in FILE`） |
 | `--phased-fasta FILE` / `--msa-snp` | MSA SNP 路线 |
 | `--legacy-lineages` | MSA SNP 库用 1.0.0 的血统列表（只为复现 1.0.0；见第 8 节） |
-| `--longread FILE` | 长读长 BAM |
+| `--longread FILE` | 长读长 BAM（1.2.0 自动生成 `LongRead_ECs.tsv` 并默认启用联合等价类 EM） |
+| `--lr-mode {joint,joint-global,prior}` / `--lr-weight X` | （1.2.0，默认 `joint` / `1.0`）长读长整合模式：`joint`（簇内剖面 LR+SR 联合等价类 EM）、`joint-global`（全局共享摩尔丰度）或 `prior`（1.1.x Dirichlet 先验） |
+| `--bootstrap N` / `--boot-seed S` | （1.2.0，默认 `0` 关 / 种子 `42`）等价类 Poisson bootstrap 重复次数与随机种子，输出 `.uncertainty.tsv` 与 `.identifiability.tsv` |
 
 输入输出：`-d/--data-dir`（FASTQ 与共用索引，默认 `./data`）、`-o/--out-dir`（默认 `./results`）、
 `--no-text`（只写二进制；默认每个样本定量结束后另外写出 1.0.0 的文本文件，不计入耗时）。
@@ -295,7 +292,7 @@ lq em -a ancestry.tsv -t results/S/Global_Theta_Matrix.lqb --fasta mRNA.fa --par
 
 | 参数 | 说明 |
 |---|---|
-| `--aligner {bowtie2,lqmapper,lqmap,lqmapall,sa}` | 默认 `bowtie2`（RSEM 参数，N 不罚分，流式读入）；`lqmapper`（别名 `lqmap`）= 自带严格端到端无空位比对器（同规则、零外部依赖）；`lqmapall` = 自带宽松比对器（5'/3' 末端悬垂软截断、±3 bp 小 indel、缺失 UTR 边界配对挽救，共享同一索引）；`sa` = Salmon 提候选再验证 |
+| `--aligner {lqmapper,lqmap,lqmapall,bowtie2,sa}` | 默认 `lqmapper`（1.2.0 起默认，别名 `lqmap`，自带严格端到端无空位比对器，零外部依赖）；`lqmapall` = 自带宽松比对器（5'/3' 末端悬垂软截断、±3 bp 小 indel、缺失 UTR 边界配对挽救，共享同一索引）；`bowtie2` = 可选外部 bowtie2（RSEM 参数；`LQ_COMPAT_100=1` 时默认）；`sa` = 可选 Salmon 提候选再验证 |
 | `--max-alignments N` | bowtie2 每个片段最多报几个比对（默认 200） |
 | `--salmon PATH` | `--aligner sa` 用的 salmon |
 
@@ -320,7 +317,7 @@ EM（Step 03）：
 | 参数 | 说明 |
 |---|---|
 | `-t, --threads N` | 线程数（默认 16） |
-| `--kmer N` | Theta k-mer 长度（默认 21） |
+| `--kmer N` / `--kmer-theta` | Theta k-mer 长度（默认 21）；1.2.0 当 `--theta-prior-kmer=0` 时自动跳过无用的 Theta FASTQ 扫描（加 `--kmer-theta` 或 `LQ_COMPAT_100=1` 可强制全扫描） |
 | `--lineage-kmer N` | 血统 marker k-mer 长度（默认 31） |
 | `--shrinkage F` / `--adaptive-shrinkage` | Theta 收缩强度（默认 10.0）/ 簇自适应收缩 |
 | `--no-paired-bonus` | 关闭双端配对加成 |
@@ -468,7 +465,7 @@ lq snpdb-vcf --vcf pop.vcf.gz --gff3 genome.gff3 --sample-lists A:A.txt D:D.txt 
 ```bash
 lq map --fasta mRNA.fa --r1 S_1.fq.gz --r2 S_2.fq.gz --aligner lqmapper --map-cache data/lqmap.k21.bin --threads 16 > S.sam
 lq map --fasta cds.fa  --r1 S_1.fq.gz --r2 S_2.fq.gz --aligner lqmapall --map-cache data/lqmap.k21.bin --threads 16 > S.sam
-lq lrcount --bam longreads.bam -o LongRead_Counts.tsv --threads 8
+lq lrcount --bam longreads.bam -o LongRead_Counts.tsv --ec-out LongRead_ECs.tsv --threads 8
 lq export results/S1/S1.lqres                     # -> EM_Final_Expression.tsv, S1.idxstats.tsv, S1.efflen.tsv
 lq export results/S1/Global_Theta_Matrix.lqb      # -> Global_Theta_Matrix.tsv
 ```
@@ -484,7 +481,9 @@ lq export results/S1/Global_Theta_Matrix.lqb      # -> Global_Theta_Matrix.tsv
 | `<sample>.lqres` | 二进制结果：每个目标的 EM（初始 Theta、EM 分配的片段数、最终 Theta）、EM 用的有效长度、每条参考序列的比对数 |
 | `Global_Theta_Matrix.lqb` | 二进制的每拷贝 Theta 先验 |
 | `EM_Final_Expression.tsv` 等文本 | 默认由上面两个二进制转写（见下），`--no-text` 时没有 |
-| `<sample>.bowtie2.log` / `.salmon.log` | 比对器摘要 |
+| `<sample>.uncertainty.tsv` | （1.2.0，启用 `--bootstrap N` 时）每拷贝 bootstrap 均值/标准差/90% 置信区间、优势拷贝概率、唯一片段比例与相同序列池大小 |
+| `<sample>.identifiability.tsv` | （1.2.0，启用 `--bootstrap N` 时）每簇拷贝/谱系 bootstrap TVD、优势拷贝稳定性、可辨识度得分与 4 级置信分级（`High` / `Moderate` / `Lineage_Only` / `Low` / `NoData`） |
+| `<sample>.bowtie2.log` / `.salmon.log` | 比对器摘要（仅在使用可选 `--aligner bowtie2`/`sa` 时生成） |
 | `aligner.txt` | 这个样本目录用的比对器 |
 
 默认写出（或 `lq export` 还原出）的文本文件：`EM_Final_Expression.tsv`（有长读长时为
@@ -494,9 +493,9 @@ lq export results/S1/Global_Theta_Matrix.lqb      # -> Global_Theta_Matrix.tsv
 
 不写 BAM，也不写逐 read 的血统概率表；需要逐片段诊断时用 `lq quant --debug-frag FILE`。
 
-数据目录（`<data-dir>/`）里可复用的中间产物：`transcript_index_bt2.*`（bowtie2 索引）、`lqmap.k21.bin`（lqmap 索引）、
+数据目录（`<data-dir>/`）里可复用的中间产物：`lqmap.k21.bin`（默认内置比对器索引）、`transcript_index_bt2.*`（可选 bowtie2 索引）、
 `lqcore_theta.k*.bin`（Theta k-mer 索引）、`ancestor_transcripts/`、`lineage_markers/{NAME}.fasta`（建好的 marker）、
-`lqcore_markers.k*[.clean].bin`（marker 索引）、`SNP_DB_*.lq.tsv`、`LongRead_Counts.tsv`。
+`lqcore_markers.k*[.clean].bin`（marker 索引）、`SNP_DB_*.lq.tsv`、`LongRead_Counts.tsv`、`LongRead_ECs.tsv`。
 
 **表达矩阵**：`lq matrix -r <out-dir> -o orphans.tsv`（几秒；不算在定量耗时里），
 写 `<out-dir>/LineageQuant_Final_Merged_TPM.tsv`，与 1.0.0 Step 04 的文件相同：
@@ -554,11 +553,11 @@ lq export results/S1/Global_Theta_Matrix.lqb      # -> Global_Theta_Matrix.tsv
 默认就有（每个样本目录里的 `EM_Final_Expression.tsv` 等）；用了 `--no-text` 的话，`lq export <样本>.lqres`。
 
 **Q：怎么复现 1.0.0 / 1.0 之前的结果？**
-1.0.0：1.1.0 的默认参数即可（MSA SNP 路线加 `--legacy-lineages`，Theta 用 `--theta-sum` 对上当时的 Python 版本）。
+1.0.0：设置环境变量 `LQ_COMPAT_100=1` 即可（自动恢复 `bowtie2`、朴素 EM、5000 轮上限、完整 `theta` 扫描与 `--lr-mode prior`；MSA SNP 路线加 `--legacy-lineages`，Theta 用 `--theta-sum` 对上当时的 Python 版本）。
 1.0 之前（HISAT2、按簇 EM）需要 LineageQuant 1.0.0：`--aligner hisat2 --em-engine legacy --eff-len off`。
 
-**Q：bowtie2 太慢？**
-用 `--aligner lqmap`（比对规则相同，快好几倍），再加 `--em-accel squarem`。
+**Q：如何进一步加快多样本或超大转录组定量？**
+1.2.0 默认已启用内置 `lqmapper`、连通分量 `SQUAREM-CC` 与自动 `theta --skip-scan`；单样本超大测序深度还可使用 `lq quant --chunk i/N --part-out` 拆到多个计算节点并行扫描，再用 `lq em --parts` 合并做一次 EM。
 
 **Q：有一部分片段没被计数？**
 默认比对（`bowtie2` 和 `lqmapper`）是端到端的且要求两端成对：一端落在注释转录本之外（未注释的同工型、UTR 延伸）的片段不计数。若注释不完整或仅有 CDS，可切换 `--aligner lqmapall`（支持末端悬垂软截断、±3 bp 小 indel 与缺失 UTR 边界配对挽救）。

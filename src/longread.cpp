@@ -523,16 +523,18 @@ int lrpick_main(int argc, char** argv) {
 
 // ======================================================================================== lrcount
 struct CountOpts {
-    std::string bam, sam, out = "LongRead_Counts.tsv", legacy, summary, tmpdir, zmw = "auto";
+    std::string bam, sam, out = "LongRead_Counts.tsv", ec_out, legacy, summary, tmpdir, zmw = "auto";
     double as_tol = 0.0, min_id = 0.70;
     int min_len = 150, threads = 4;
 };
 
 void count_usage() {
     std::fprintf(stderr,
-        "usage: lqcore lrcount (--bam BAM | --sam SAM|-) [-o LongRead_Counts.tsv] [--legacy-out F] [--summary F]\n"
-        "        [--as-tol 0] [--min-aln-len 150] [--min-identity 0.70] [--zmw-dedup auto|on|off] [--threads 4]\n"
-        "  molecules per allele copy (C++ port of lineagequant/longread/extract_prior.py, same output)\n");
+        "usage: lqcore lrcount (--bam BAM | --sam SAM|-) [-o LongRead_Counts.tsv] [--ec-out LongRead_ECs.tsv]\n"
+        "        [--legacy-out F] [--summary F] [--as-tol 0] [--min-aln-len 150] [--min-identity 0.70]\n"
+        "        [--zmw-dedup auto|on|off] [--threads 4]\n"
+        "  molecules per allele copy (C++ port of lineagequant/longread/extract_prior.py, same output)\n"
+        "  1.2.0: --ec-out writes molecule-deduplicated LR equivalence classes for Joint LR+SR EM (--lr-ec)\n");
 }
 
 // child process "sh -c CMD" whose stdout we read. Unlike popen(): its own process group with SIGPIPE at the
@@ -719,6 +721,7 @@ int lrcount_main(int argc, char** argv) {
         if (a == "-b" || a == "--bam") o.bam = need(i);
         else if (a == "--sam") o.sam = need(i);
         else if (a == "-o" || a == "--out") o.out = need(i);
+        else if (a == "--ec-out") o.ec_out = need(i);
         else if (a == "--legacy-out") o.legacy = need(i);
         else if (a == "--summary") o.summary = need(i);
         else if (a == "--as-tol") { if (!py_float(need(i), o.as_tol)) die("--as-tol: not a number"); }
@@ -1022,6 +1025,31 @@ int lrcount_main(int argc, char** argv) {
     } else n = u;
 
     // ---- outputs
+    if (!o.ec_out.empty()) {
+        // 1.2.0: export exact molecule-deduplicated LR equivalence classes for Joint LR+SR EM (--lr-ec).
+        // Each ec_items[e] is already unique and sorted by allele name; deterministic across runs.
+        std::string tmp = o.ec_out + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "w");
+        if (!f) die("cannot write " + o.ec_out);
+        std::vector<char> obuf(1 << 20);
+        setvbuf(f, obuf.data(), _IOFBF, obuf.size());
+        std::fputs("#LQ_LREC_V1\nweight\talleles\n", f);
+        long long n_ec_out = 0;
+        for (size_t e = 0; e < ec_items.size(); ++e) {
+            double wv = ecs.vals[e];
+            if (!(wv > 0.0) || ec_items[e].empty()) continue;
+            std::fprintf(f, "%.6f\t", wv);
+            const auto& ks = ec_items[e];
+            for (size_t j = 0; j < ks.size(); ++j) {
+                if (j) fputc(',', f);
+                fputs(anames[ks[j]].c_str(), f);
+            }
+            fputc('\n', f);
+            ++n_ec_out;
+        }
+        if (fclose(f) != 0 || rename(tmp.c_str(), o.ec_out.c_str()) != 0) die("cannot write " + o.ec_out);
+        logm("[INFO] [1.2.0] long-read equivalence classes: " + commas(n_ec_out) + " classes -> " + o.ec_out);
+    }
     long long n_al = 0;
     {
         std::string tmp = o.out + ".tmp";
